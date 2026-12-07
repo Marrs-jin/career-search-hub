@@ -489,3 +489,65 @@ body { background: #fff; }
 .clustertable th, .clustertable td { text-align: left; vertical-align: top; padding: 8px 10px; border-top: 1px solid var(--line); }
 .clustertable thead th { border-top: 0; font-size: 12.5px; color: var(--ink-2); text-transform: uppercase; letter-spacing: .04em; }
 .clustertable tbody th { font: 600 15px var(--serif); white-space: nowrap; } .clustertable .mono { font-family: ui-monospace, monospace; font-size: 13px; white-space: nowrap; }
+
+/* Active Jobs and Search: two collapsible sections (Nov 9, 2026) */
+#v-search .resgroup { margin-bottom: 18px; }
+#v-search .resgroup > summary .muted { text-align: right; }
+#v-search .resgroup > .filters { border-top-width: 1px; }
+#v-search .resgroup > .results, #v-search .resgroup > #resbox { margin-top: 14px; }
+#v-search .resgroup > #resbox .section-head { margin-top: 4px; }
+#v-search .filters .chk { display: flex; gap: 8px; align-items: center; font-size: 14px; }
+#v-search .filters .field > .hint { margin-top: 2px; }
+#v-search .filters .chk { justify-content: flex-start; margin-top: 10px; }
+#v-search .filters .chk input { width: auto; flex: none; margin: 0; }
+
+/* Active Jobs table (Nov 9, 2026) */
+.tablewrap { margin-top: 12px; overflow-x: auto; border: 1px solid var(--line); border-radius: var(--r); background: var(--paper); }
+.jobtable { width: 100%; border-collapse: collapse; font-size: 14px; min-width: 980px; }
+.jobtable th { position: sticky; top: 0; background: var(--paper-2); text-align: left; font-weight: 600; font-size: 13px; color: var(--ink-2); border-bottom: 1px solid var(--line); padding: 0; white-space: nowrap; }
+.jobtable th button { all: unset; cursor: pointer; display: flex; gap: 6px; align-items: center; padding: 9px 10px; width: 100%; box-sizing: border-box; }
+.jobtable th button:hover { background: var(--accent-soft); }
+.jobtable th button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.jobtable th .arr { font-size: 10px; color: var(--mute); opacity: .55; }
+.jobtable th.on { color: var(--ink); } .jobtable th.on .arr { color: var(--accent); opacity: 1; }
+.jobtable td { padding: 9px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.jobtable tbody tr:last-child td { border-bottom: 0; }
+.jobtable tr.jrow { cursor: pointer; }
+.jobtable tr.jrow:hover { background: var(--paper-2); }
+.jobtable tr.jrow[aria-selected="true"] { outline: 2px solid var(--accent); outline-offset: -2px; background: var(--accent-soft); }
+.jobtable .c-fit { width: 64px; text-align: center; } .jobtable .c-fit .num { display: block; font: 600 19px var(--serif); color: var(--ink); } .jobtable .c-fit .fw { font-size: 11.5px; color: var(--mute); }
+.jobtable .c-title { min-width: 280px; } .jobtable .c-title .t { font-weight: 600; font-size: 14.5px; }
+.jobtable .c-title .blurb { margin-top: 3px; font-size: 13px; color: var(--ink-2); line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.jobtable .c-loc { max-width: 190px; overflow-wrap: anywhere; }
+.jobtable .c-added { white-space: nowrap; }
+.jobtable .c-acts { white-space: nowrap; width: 1%; } .jobtable .c-acts .btn { margin: 0 4px 4px 0; display: inline-block; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+main, .view { min-width: 0; }
+.jobtable { min-width: 900px; }
+.jobtable .c-loc { min-width: 150px; max-width: 220px; display: table-cell; }
+.jobtable .c-loc { overflow-wrap: break-word; }
+.jobtable .c-acts { width: 118px; }
+.jobtable .c-acts .btn, .jobtable .c-acts .chip { display: block; width: 100%; box-sizing: border-box; margin: 0 0 4px; text-align: center; }
+.jobtable td:nth-child(3) { min-width: 120px; }
+.jobtable { min-width: 0; font-size: 13.5px; }
+.jobtable td { padding: 8px 8px; } .jobtable th button { padding: 9px 8px; }
+.jobtable .c-title { min-width: 230px; }
+.jobtable .c-loc { min-width: 120px; max-width: 165px; }
+.jobtable .c-acts { width: 100px; }
+.jobtable td:nth-child(3) { min-width: 100px; max-width: 150px; overflow-wrap: break-word; }
+
+/* Morning reading (Today) */
+.card.stream { padding: 14px 16px; }
+.streamtop { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 6px; }
+.streamgroup { padding: 8px 0; border-top: 1px solid rgba(0,0,0,.1); }
+.streamrow { margin-top: 6px; overflow-wrap: anywhere; }
+.card.stream + .card.stream { margin-top: 10px; }
+
+/* Morning reading box and its own tab (Dec 3, 2026) */
+.readbox { display: block; text-decoration: none; color: inherit; border-left: 4px solid var(--tc); }
+.readbox:hover { background: var(--tc-soft); }
+.readbox h3 { margin: 0 0 4px; }
+body[data-tab="reading"] { --tc: #2457D6; --tc-soft: #D8E4FC; --tc-ground: #FFFFFF; --card-tint: #FFFFFF; }
+body[data-tab="reading"] .rail { display: none; }
+body[data-tab="reading"] .shell { grid-template-columns: 1fr; }
+body[data-tab="reading"] main { max-width: 820px; margin: 0 auto; width: 100%; }

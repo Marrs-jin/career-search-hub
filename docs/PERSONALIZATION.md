@@ -54,8 +54,28 @@ Asked as one list; each line became a change.
 - The main track suggests a resume when saving a job. (A direct question about *where* this appears led to a written walk-through of the two places it happens.)
 - Existing records were re-sorted by an estimate, shown with a "~" until edited.
 
+## Dec 2 to Dec 7: more sources, budgets, reading and events
+| Request | What was built |
+|---|---|
+| Duplicate listings from several sources | Fold same employer and title into one row, with a "+N more" count |
+| Search should respect job boards I added and stay under a paid-search budget | A rank boost for board listings, a standing location-exclusion setting, a counted monthly Brave cap (default 800, hard maximum 900) and an optional Serper key |
+| Some sites refuse scripted requests | Browser-style headers, then a retry through the computer's own `curl` |
+| Read specific boards directly (EU portal, EU Careers, Built In, a recruiter-network site, an RSS board, a newsletter) | One reader per site, chosen by a `fetch` field on the Resource |
+| EU portal: full time, English only, keyword-qualified; drop anything needing another language | Each posting is checked for required or strongly desired non-English languages and for being written in another language; nice-to-have languages are noted in the snippet |
+| Add a general Built In board next to the Chicago one | Same reader, national page, its own keyword list |
+| Weekly tasks should be entered like daily tasks | The same one-line add box |
+| Move morning reading to a box on the right that opens in a new tab; put fresh finds under the tasks | A *Morning reading* card linking to `/#reading`, a single-column reading page |
+| Newsletters and podcasts as a morning stream | `stream_feeds.py` reads a feed list into `data/stream.json` |
+| Add contacts from a public coffee-chat directory to Networking, with links and a note on a good question to ask | Contact rows gained *Book a chat* and *Newsletter* links, a short bio and a next-step note |
+| Add a public conference spreadsheet to the search | Not the job search: a third Networking view, *Events*, read from the sheet's CSV export, with tag and place filters |
+| Update the public repository | A scripted scrub of the live code (personal migrations, a personal reading card and contact data removed; neutral defaults), smoke-tested on an empty data folder |
+
+## Dec 7: publishing a scrubbed copy
+The live Hub is not a git repository and carries one person's data, settings and one-time migrations. The public copy is produced from it by a script that removes the personal migrations and seeds, replaces defaults with neutral ones, drops the personal reading card, and writes files into a local clone. The result was checked by starting it on an empty data folder, opening every tab in a headless browser and sweeping the files for personal names and places.
+
 ## Patterns worth noting
 - **Principle stated by the user, then applied everywhere:** "keep functionality in a single spot."
 - **Bugs reported by use, not by test:** the reminder, the clipped pop-up, the colour clashes and the typing focus loss were all found by using the app. Fixes were reproduced first, then verified in a browser.
+- **Publishing is scripted, not hand-edited:** the live copy and the public copy drift by design, so a script converts one to the other and the output is tested before it is committed.
 - **Migrations instead of edits to the data file:** every reshaping of stored data runs once at startup, with a backup first.
 - **Judgment calls are labelled:** machine-sorted records show "~" until the owner confirms them.

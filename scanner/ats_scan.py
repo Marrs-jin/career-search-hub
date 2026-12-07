@@ -7,7 +7,7 @@ Commands
   digest    [--top N]          print top-scored NEW/open listings + bank count (compact markdown)
   verify                       re-check links of top listings (closed/redirect detection)
   enrich    [--top N]          fetch descriptions for top listings: pay, years asked, clearance/people-mgmt language, content score
-  sync-tracker                 rebuild rejected.json from tracker.xlsx (needs openpyxl)
+  sync-tracker                 rebuild rejected.json from Tracker/Claude Job Tracker 2026.xlsx (needs openpyxl)
 Sources: greenhouse, lever, ashby, smartrecruiters, workable, workday.
 Optional keyed APIs (not enabled): ADZUNA_APP_ID/ADZUNA_APP_KEY, USAJOBS_API_KEY/USAJOBS_EMAIL.
 """
@@ -19,9 +19,17 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 EMP = os.path.join(HERE, "employers.json")
 STATE = os.path.join(HERE, "jobs_state.json")
 REJ = os.path.join(HERE, "rejected.json")
-TRACKER = os.path.join(HERE, "tracker.xlsx")  # optional: a spreadsheet of past applications, used by sync-tracker
-PAY_FLOOR = int(os.environ.get("PAY_FLOOR", "0"))  # listings whose top pay is below this are penalised (0 = off)
+TRACKER = os.path.join(HERE, "..", "Tracker", "Claude Job Tracker 2026.xlsx")
+PAY_FLOOR = 67000  # from JOB_CONTEXT.md (approximate, location dependent)
 UA = {"User-Agent": "Mozilla/5.0 (personal job search script)", "Accept": "application/json"}
+
+
+def _save_json(path, obj):
+    """Write to a temporary file, then swap it in, so a reader (the Daily Hub) never sees a half-written file."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=1)
+    os.replace(tmp, path)
 
 def http(url, data=None, timeout=20):
     body = json.dumps(data).encode() if data is not None else None
@@ -120,15 +128,14 @@ NEG = [(r"sales|account (exec|manager)|business development|recruit|talent|marke
        (r"\b(vp|vice president|svp|evp|chief (?!of staff)|head of|director|principal)\b", -3),
        (r"\(20\d\d.*graduat|new grad|university grad|campus|entry[- ]level|graduate program|\bjunior\b", -4),
        (r"forensic|ediscovery|e-discovery|litigation|intellectual property|due diligence|incident response|recovery services|billing|valuation|tax\b", -4),
-       (r"team lead|people manager|supervisor|managing (consultant|director)", -3),      # people-management
-       (r"(program|project|product) manager", -2),                                         # PM-heavy
+       (r"team lead|people manager|supervisor|managing (consultant|director)", -3),      # people-management drain (JOB_CONTEXT)
+       (r"(program|project|product) manager", -2),                                         # PM-heavy drain
        (r"data scien(ce|tist)(?!.*(polic|strateg|research|evaluat|impact|social|public))", -2)]  # pure DS disconnected from context
-DEFENSE = re.compile(r"palantir|leidos|lockheed|raytheon|\brtx\b|booz allen|\bsaic\b|northrop|general dynamics|l3harris|\bbae\b|\bcaci\b|anduril|shield ai|mitre|sandia|aerospace corp|peraton|parsons", re.I)
-MISSION = {}   # {"employer substring": ("note shown on the row", score penalty)}: your own values screen
-EMP_NOTE = {}  # {"employer substring": "note shown on the row"}
-HOME = os.environ.get("HOME_CITY_RX", r"chicago|, il\b|illinois|evanston")  # regex for the home city; set HOME_CITY_RX to change it
-LOC_OK = re.compile(HOME + r"|remote|anywhere|united states|\bus\b|usa|hybrid", re.I)
-CHI = re.compile(HOME, re.I)
+DEFENSE = re.compile(r"palantir|leidos|lockheed|raytheon|\brtx\b|booz allen|\bsaic\b|northrop|general dynamics|l3harris|\bbae\b|\bcaci\b|anduril|shield ai|systems planning and analysis|mitre|sandia|aerospace corp|peraton|parsons", re.I)
+MISSION = {"enova": ("high-cost consumer lending (mission concern)", -3)}
+EMP_NOTE = {"guidehouse": "federal/defense work mix", "boeing": "defense mix", "accenture": "federal practice mix"}
+LOC_OK = re.compile(r"chicago|, il\b|illinois|evanston|oak brook|remote|anywhere|united states|\bus\b|usa|hybrid", re.I)
+CHI = re.compile(r"chicago|, il\b|illinois|evanston", re.I)
 
 DOMAIN_IDX = {0, 1, 3, 4}   # POS groups that signal subject matter (AI gov, simulation, policy/urban/climate, mixed-methods/evaluation)
 
@@ -259,7 +266,7 @@ def cmd_enrich(a):
         if not hid and sc >= a.min: rows.append((sc, j))
     rows.sort(key=lambda x: -x[0]); rows = rows[:a.top]
     with ThreadPoolExecutor(6) as ex: list(ex.map(enrich_one, [j for _, j in rows]))
-    json.dump(st, open(STATE, "w"), indent=1)
+    _save_json(STATE, st)
     print(f"enriched {sum(1 for _, j in rows if j.get('enr'))}/{len(rows)}")
 
 def cmd_sync_tracker(a):
@@ -269,7 +276,7 @@ def cmd_sync_tracker(a):
     for r in list(ws.iter_rows(values_only=True))[2:]:
         if r[1] and str(r[4]).lower() in ("rejected", "applied", "interview", "withdrawn"): rows.append({"org": str(r[1]), "role": str(r[2] or ""), "status": str(r[4])})
     rej["rejected"] = rows
-    json.dump(rej, open(REJ, "w"), indent=1); print(f"synced {len(rows)} tracker rows")
+    _save_json(REJ, rej); print(f"synced {len(rows)} tracker rows")
 
 # ---------- commands ----------
 def slugs(name):
@@ -299,7 +306,7 @@ def cmd_discover(a):
                     if a.watch: f["watch"] = True
                     emp["boards"].append(f); have.add((f["ats"], f["slug"]))
                     print(f"FOUND {f['name']:30} {f['ats']:16} {f['slug']:25} {f['n']} jobs")
-    json.dump(emp, open(EMP, "w"), indent=1)
+    _save_json(EMP, emp)
 
 def cmd_scan(a):
     emp = load(EMP, {"boards": []}); st = load(STATE, {"jobs": {}, "runs": []})
@@ -323,7 +330,7 @@ def cmd_scan(a):
     for i, j in st["jobs"].items():  # anything from scanned boards no longer present = closed
         if i not in seen_now and j.get("last_seen") != today and j.get("open") and not a.city: j["open"] = False
     st["runs"].append(dict(date=today, new=new, total_seen=len(seen_now)))
-    json.dump(st, open(STATE, "w"), indent=1)
+    _save_json(STATE, st)
     print(f"scanned {len(emp['boards'])} boards; matching listings seen {len(seen_now)}; new {new}")
 
 def cmd_digest(a):
@@ -348,7 +355,7 @@ def cmd_verify(a):
         bad = s != 200 or "error=true" in final or bool(CLOSED.search(txt))
         j["verified"] = datetime.now().strftime("%Y-%m-%d"); j["link_ok"] = not bad
         print(("DEAD " if bad else "OK   ") + f"{s} {j['title'][:50]} — {j['employer']} {j['url']}")
-    json.dump(st, open(STATE, "w"), indent=1)
+    _save_json(STATE, st)
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(); sp = p.add_subparsers(dest="cmd", required=True)

@@ -2,11 +2,11 @@
 """Daily Hub: one local page to run the day's job search and applications.
 
 Run:  python3 hub.py          (opens http://127.0.0.1:8765 in your browser)
-Needs only Python 3 (standard library). Uses the scanner in ./scanner.
+Needs only Python 3 (standard library). Uses the scanner in ../Claude Resources_jobsearch.
 Your data lives in data/hub.json (backups in data/backups/).
 """
 import argparse, json, os, re, sys, threading, time, traceback, uuid, webbrowser, html as htmllib
-import contextlib, io, shutil, urllib.parse, urllib.request
+import contextlib, io, shutil, subprocess, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -22,6 +22,7 @@ SCAN_DIR = os.environ.get("HUB_SCANNER_DIR") or os.path.join(HERE, "scanner")
 SCAN_DIR = os.path.abspath(SCAN_DIR)
 
 sys.path.insert(0, SCAN_DIR)
+IMPORT_ERROR = [""]
 try:
     import ats_scan  # the existing scanner; the hub calls its functions directly
 except Exception as e:  # pragma: no cover
@@ -29,12 +30,15 @@ except Exception as e:  # pragma: no cover
     IMPORT_ERROR[0] = f"Could not load the scanner from {SCAN_DIR}: {type(e).__name__}: {e}"
     ats_scan = None
 
+import events_sheet as EV  # conference calendar for the Networking tab (reads a public Google Sheet, cached in data/events.json)
 import search_sources as SS  # where-parsing, web search, local sites, summaries (lives next to hub.py)
+import fit_feedback as FB    # your own fit scores on passed listings -> data/fit_feedback.json / .md (lives next to hub.py)
 
 EXTRA_FILE = os.path.join(DATA_DIR, "extra_jobs.json")      # listings found by web search and local sites
 BLURB_FILE = os.path.join(DATA_DIR, "blurbs.json")          # short job summaries
+LOCAL_FILE = os.path.join(DATA_DIR, "local_sources.json")   # city-specific job sites
 ERR_FILE = os.path.join(DATA_DIR, "errors.json")            # error log shown on the Error log tab
-SECRET_KEYS = ("google_api_key", "google_cse_id", "anthropic_api_key")
+SECRET_KEYS = ("google_api_key", "google_cse_id", "anthropic_api_key", "serper_api_key", "brave_api_key")
 CUSTOM_MD = os.path.join(HERE, "CUSTOMIZATIONS.md")         # readable copy of the customization record (How it works)
 RES_LABEL = {"board": "Job Boards", "local": "Local-Specific Job Resources", "large": "Large Employers", "small": "Small Employers", "own": "Self-generated resources"}
 LAYER_VIA = {"board": "jobboard", "large": "large", "small": "small"}
@@ -58,10 +62,8 @@ TRACKS = {  # the six clusters of the Career Fit Map; used to filter and to word
 }
 
 
-
 # ------------------------------------------------------------------ error log
 _err_lock = threading.Lock()
-IMPORT_ERROR = [""]
 
 
 def _err_load():
@@ -137,14 +139,18 @@ def today():
 
 
 def read_json(path, default):
-    try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
-    except FileNotFoundError:
-        return default
-    except Exception as e:
-        log_error("data file", f"Could not read {os.path.basename(path)}: {type(e).__name__}: {e}")
-        return default
+    for attempt in range(3):  # a file that is being written right now reads as broken for a moment: wait and look again
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return default
+        except Exception as e:
+            if attempt < 2 and isinstance(e, ValueError):
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            log_error("data file", f"Could not read {os.path.basename(path)}: {type(e).__name__}: {e}")
+            return default
 
 
 def atomic_write(path, obj):
@@ -198,6 +204,7 @@ def load_hub():
     for k in ("companies", "people"):
         HUB["networking"].setdefault(k, [])
     HUB.setdefault("todos", [])
+    HUB.setdefault("weekly_tasks", [])      # recurring weekly tasks (Dec 2, 2026): {id, text, note, url, weekday (0=Mon..6=Sun or null), last_done, created}
     HUB.setdefault("notes", [])
     if not isinstance(HUB.get("reference"), list):  # background notes worth keeping when tuning the search
         HUB["reference"] = []
@@ -206,10 +213,23 @@ def load_hub():
         HUB["goals"].setdefault(k, [])
     s.setdefault("small_auto", True)
     s.setdefault("small_last_check", "")
+    s.setdefault("search_auto", True)       # one full search a week, using the settings saved on Active Jobs and Search
+    s.setdefault("search_last_run", "")
+    s.setdefault("search_last_try", "")
     s.setdefault("reminder_snooze_until", "")
+    if s.get("reminder_v") != 2:  # Nov 7, 2026: the old Dismiss button hid the reminder for good. Show it again; it now has Snooze.
+        s["reminder_dismissed"], s["reminder_snooze_until"], s["reminder_v"] = False, "", 2
     seed_defaults()
     if not isinstance(HUB.get("customizations"), list):
         HUB["customizations"] = []  # the personalization record starts empty: add a line each time you ask for a change
+
+
+
+
+
+
+
+
 
 
 def seed_defaults():
@@ -229,7 +249,7 @@ def seed_defaults():
 
 def write_customizations_md():
     try:
-        out = ["# How this page has been personalized", "", "Same record as the one at the bottom of the How it works tab (stored in data/hub.json under `customizations`).", ""]
+        out = ["# Daily Hub: how this page has been personalized", "", "Same record as the one at the bottom of the How it works tab (stored in data/hub.json under `customizations`).", ""]
         for e in sorted(HUB.get("customizations", []), key=lambda x: x.get("date", ""), reverse=True):
             out.append(f"## {e.get('date', '')}: {e.get('title', '')}")
             out += [f"- {it}" for it in e.get("items", [])]
@@ -240,6 +260,34 @@ def write_customizations_md():
             f.write("\n".join(out))
     except Exception as e:
         log_error("customization record", f"{type(e).__name__}: {e}", level="warn")
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 def do_custom(b):
@@ -336,6 +384,10 @@ def sync_marks_to_state():
             if j and j.get("decision") != want:
                 j["decision"] = want
                 j["reason"] = m.get("reason", "")
+                if m.get("own_fit") is not None:
+                    j["own_fit"] = m["own_fit"]
+                if m.get("why"):
+                    j["why"] = m["why"]
                 changed = True
         if changed:
             atomic_write(ats_scan.STATE, st)
@@ -376,6 +428,44 @@ def rank_map():
     return _rank["map"]
 
 
+_REMOTE_RX = re.compile(r"remote|anywhere|work from home|telecommut", re.I)
+_GENERIC_PLACE = re.compile(r"^(us|usa|u\.s\.a?\.?|united states|america|americas|north america|emea|europe|eu|global|worldwide|nationwide)$", re.I)
+MODE_LABEL = {"inperson": "In person", "hybrid": "Hybrid", "remote": "Remote", "unstated": "Not stated"}
+MODE_ORDER = ("inperson", "hybrid", "remote", "unstated")
+
+
+def job_modes(j):
+    """The ways a listing can be worked: any of inperson / hybrid / remote, or ['unstated'] when the posting says nothing.
+    The listing's own remote field (remote / hybrid / onsite) counts first, then the location text. 'Chicago, IL or Remote'
+    is both in person and remote."""
+    f = str(j.get("remote") or "").strip().lower()
+    loc, title = str(j.get("loc") or ""), str(j.get("title") or "")
+    m = set()
+    if f == "remote":
+        m.add("remote")
+    elif f == "hybrid":
+        m.add("hybrid")
+    elif f in ("onsite", "on-site", "in person", "in-person"):
+        m.add("inperson")
+    parts = [p.strip() for p in re.split(r"[;|/]|\bor\b|\band\b", loc, flags=re.I) if p.strip()]
+    for p in parts or [loc]:
+        if _REMOTE_RX.search(p):
+            m.add("remote")
+        elif re.search(r"hybrid", p, re.I):
+            m.add("hybrid")
+        elif p and not _GENERIC_PLACE.match(p) and len(parts) > 1:
+            m.add("inperson")  # a named place next to a remote option
+    if not m and re.search(r"hybrid", title, re.I):
+        m.add("hybrid")
+    if not m and re.search(r"\bon-?site\b|in[- ]person|in[- ]office", f"{loc} {title}", re.I):
+        m.add("inperson")
+    return [k for k in MODE_ORDER if k in m] or ["unstated"]
+
+
+def mode_label(modes):
+    return " / ".join(MODE_LABEL[k] for k in modes)
+
+
 def job_view(j, rej=None, cache=None):
     """Turn a scanner job into what the page shows."""
     r = rank_map().get(j["id"])
@@ -393,7 +483,7 @@ def job_view(j, rej=None, cache=None):
         "loc": j.get("loc", ""), "url": j.get("url", ""), "posted": j.get("posted", ""),
         "first_seen": j.get("first_seen", ""), "score": sc, "flags": flags, "hidden": hidden,
         "remote": bool(re.search(r"remote|anywhere", f"{j.get('loc','')} {j.get('remote','')}", re.I)),
-        "dept": j.get("dept", ""), "open": j.get("open", True), "link_ok": j.get("link_ok"),
+        "dept": j.get("dept", ""), "open": j.get("open", True), "link_ok": j.get("link_ok"), "modes": job_modes(j), "mode_label": mode_label(job_modes(j)),
         "pay": [enr.get("pay_min"), enr.get("pay_max")] if enr.get("pay_max") else None,
         "years": enr.get("years") or 0, "mark": m, "source": "scan",
         "via": j.get("via") or "board", "group": VIA_GROUP.get(j.get("via") or "board", "large"), "source_name": j.get("source_name", ""), "blurb": blurb_for(j["id"]),
@@ -405,7 +495,7 @@ def manual_view(mj):
     return {
         "id": mj["id"], "title": mj.get("title", ""), "employer": mj.get("employer", ""), "loc": mj.get("loc", ""),
         "url": mj.get("url", ""), "posted": "", "first_seen": mj.get("added", ""), "score": mj.get("score"),
-        "flags": mj.get("flags", []), "hidden": False, "remote": False, "dept": "", "open": True, "link_ok": None,
+        "flags": mj.get("flags", []), "hidden": False, "remote": False, "modes": job_modes(mj), "mode_label": mode_label(job_modes(mj)), "dept": "", "open": True, "link_ok": None,
         "pay": mj.get("pay"), "years": 0, "mark": m, "source": "manual", "notes": mj.get("notes", ""), "via": "manual", "group": "manual", "source_name": "", "blurb": None,
         "deadline": mj.get("deadline", ""),
     }
@@ -422,9 +512,52 @@ def any_job_view(jid):
 
 
 # ------------------------------------------------------------------ extra sources, summaries
+class BraveBudget:
+    """Counts Brave Search requests per calendar month in data/brave_usage.json and refuses to send more than the limit.
+    Brave charges $5 per 1,000 requests and gives $5 of credit a month, so 1,000 requests would use the whole credit; the limit defaults to 800 and
+    can never be set above 900 here, which leaves room for requests that were counted differently on Brave's side."""
+    HARD_MAX = 900
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.path = os.path.join(DATA_DIR, "brave_usage.json")
+
+    def cap(self):
+        try:
+            c = int(HUB.get("settings", {}).get("brave_monthly_cap") or 800)
+        except (TypeError, ValueError):
+            c = 800
+        return max(0, min(c, self.HARD_MAX))
+
+    def _read(self):
+        m = datetime.now().strftime("%Y-%m")
+        d = read_json(self.path, {})
+        if d.get("month") != m:
+            d = {"month": m, "used": 0}
+        return d
+
+    def used(self):
+        with self.lock:
+            return self._read()["used"]
+
+    def reserve(self):
+        with self.lock:
+            d = self._read()
+            if d["used"] >= self.cap():
+                return False, f"Brave monthly limit reached ({d['used']} of {self.cap()} requests this month)"
+            d["used"] += 1
+            atomic_write(self.path, d)
+            return True, ""
+
+
+BRAVE = BraveBudget()
+
+
 def keys():
     st = HUB.get("settings", {})
-    return {"google_key": os.environ.get("GOOGLE_API_KEY") or st.get("google_api_key", ""),
+    return {"brave_key": os.environ.get("BRAVE_API_KEY") or st.get("brave_api_key", ""), "brave_budget": BRAVE,
+            "serper_key": os.environ.get("SERPER_API_KEY") or st.get("serper_api_key", ""),
+            "google_key": os.environ.get("GOOGLE_API_KEY") or st.get("google_api_key", ""),
             "google_cx": os.environ.get("GOOGLE_CSE_ID") or st.get("google_cse_id", ""),
             "anthropic_key": os.environ.get("ANTHROPIC_API_KEY") or st.get("anthropic_api_key", ""),
             "blurb_model": st.get("blurb_model", "")}
@@ -569,10 +702,10 @@ def _board_hit_ok(url):
     return True
 
 
-def run_web_layer(W, q, track):
+def run_web_layer(W, q, tracks):
     k = keys()
     queries = []
-    for query, label in SS.build_queries(W, q, track, max_queries=4):  # web search is really LinkedIn and Indeed
+    for query, label in SS.build_queries(W, q, tracks, max_queries=12):  # one search per kind of work and place  # web search is really LinkedIn and Indeed
         queries.append((query + " site:linkedin.com/jobs", label))
         queries.append((query + " site:indeed.com", label))
     rows, errs, engine = [], [], "web"
@@ -603,7 +736,8 @@ def all_local_sources():
     for r in HUB.get("resources", []):
         u = r.get("url") or ""
         if r.get("kind") == "local" and u.startswith("http") and r.get("scan", True):
-            srcs.append({"city": r.get("city", ""), "name": r["name"], "url": u, "kind": r.get("fetch") or "auto", "slug": r.get("slug", ""), "region": r.get("region", ""), "from": "resources"})
+            srcs.append({"city": r.get("city", ""), "name": r["name"], "url": r.get("scan_url") or u, "kind": r.get("fetch") or "auto", "slug": r.get("slug", ""), "region": r.get("region", ""), "from": "resources",
+                         "queries": r.get("queries"), "countries": r.get("countries"), "issues": r.get("issues")})
     return srcs
 
 
@@ -687,7 +821,8 @@ def run_resource_layer(kind, W, label):
 
     def one(r):
         try:
-            src = {"city": "", "name": r["name"], "url": r["url"], "kind": r.get("fetch") or "auto", "slug": r.get("slug", "")}
+            src = {"city": "", "name": r["name"], "url": r.get("scan_url") or r["url"], "kind": r.get("fetch") or "auto", "slug": r.get("slug", ""),
+                   "queries": r.get("queries"), "countries": r.get("countries"), "issues": r.get("issues")}
             rows, note = SS.fetch_local_source(src, t, ats_scan)
             return r, rows, note
         except Exception as e:
@@ -707,7 +842,7 @@ def run_resource_layer(kind, W, label):
                 if budget <= 0:
                     break
                 budget -= 1
-                (hits, err), _eng = SS.web_search(f'{r["name"]} careers jobs {place}', keys(), 8)
+                (hits, err), _eng = SS.web_search(f'{r["name"]} careers jobs {place}', keys(), 8, paid=False)
                 if err and not hits:
                     note = (note + "; " if note else "") + "web search: " + str(err)[:60]
                     web_fails += 1
@@ -737,21 +872,54 @@ def run_resource_layer(kind, W, label):
     return f"{label}: {len(res)} checked, {ok} gave listings, {len(rows_all)} entries, {new} new"
 
 
+
+# ------------------------------------------------------------------ search ranking and standing rules (Dec 2, 2026)
+ALWAYS_EXCLUDE_DEFAULT = ""  # standing location exclusions, e.g. "-Boston, -Remote" (setting: always_exclude)
+BOARD_BONUS = 4        # listings from the job boards you added (Resources > Job Boards) rank above page-guessed employer pages
+NOISE_PENALTY = 4      # a listing from a large/local/small employer page with nothing on topic in its title
+NOISE_TITLE = re.compile(r"read our|cookie|privacy|terms (of|and)|sitemap|accessibility|annual report|newsletter|meet the|life at|why work|how we hire|early careers|students and graduates|^jobs?$|^careers?$", re.I)
+TOPICAL = re.compile(r"\bai\b|artificial|machine learning|responsible|ethic|govern|polic|strateg|consult|advis|research|analy|risk|trust|safety|sustainab|climate|energy|impact|urban|"
+                     r"city|public|civic|transform|innovat|program|chief of staff|generalist|economi|forecast|simulat|model|evaluat|insight|special projects|founding|associate|fellow", re.I)
+OUTSIDE_TITLE = re.compile(r"hyderabad|bengaluru|bangalore|ahmedabad|chennai|kolkata|mumbai|gurgaon|gurugram|\bggn\b|noida|\bpune\b|harare|manila|kuala lumpur|singapore|sydney|melbourne|johannesburg|nairobi|lagos|dubai|riyadh|shanghai|beijing|tokyo|seoul", re.I)
+
+
+def where_for(city):
+    """The Where box plus your standing exclusions (setting always_exclude; none by default). Exclusions only remove listings, they never add a place."""
+    extra = HUB["settings"].get("always_exclude", ALWAYS_EXCLUDE_DEFAULT)
+    return SS.Where(", ".join(x for x in ((city or "").strip().rstrip(","), extra or "") if x))
+
 # ------------------------------------------------------------------ search
 def kw_tokens(q):
     return [t for t in re.split(r"[\s,;]+", (q or "").lower()) if len(t) > 1]
 
 
+def _dk_emp(s):
+    s = re.sub(r"\(.*?\)", " ", (s or "").lower())
+    s = re.sub(r"\b(inc|corp|corporation|llc|ltd|limited|gmbh|sa|spa|srl|plc|co|company|the)\b", " ", s)
+    return re.sub(r"[^a-z0-9]+", "", s)
+
+
+def _dk_title(t, emp=""):
+    t = (t or "").lower()
+    e = (emp or "").lower().strip()
+    if e:
+        t = re.sub(r"\s*[-\u2013\u2014|,]\s*" + re.escape(e) + r"\s*$", "", t)
+    t = re.sub(r"\b(f/h|m/f/d|w/m/d|m/w/d|h/f|remote|hybrid)\b|\(.*?\)", " ", t)
+    return re.sub(r"[^a-z0-9]+", "", t)
+
+
 def search_jobs(p):
+    """Active Jobs list. Filters: place (Where terms), work mode (inperson,hybrid,remote), employer type (src), minimum fit.
+    Place applies to in-person and hybrid roles; remote roles are governed by the work-mode choice. Order: best fit, then newest."""
     rej = rejection_data()
     cache = desc_cache()
-    W = SS.Where(p.get("city"))
-    remote_mode = p.get("remote") or "include"  # include | only | exclude
+    W = where_for(p.get("city"))
+    modes = {m for m in (p.get("modes") or "").split(",") if m in MODE_ORDER} or set(MODE_ORDER)
     src = p.get("src") or "all"  # all | jobboard | local | large | small
     toks = kw_tokens(p.get("q"))
     track_rx = re.compile(TRACKS[p["track"]], re.I) if p.get("track") in TRACKS else None
     min_score = int(p.get("min") or -99)
-    show = p.get("show") or "undecided"  # undecided | saved | declined | applied | all
+    show = p.get("show") or "undecided"  # the page asks for undecided only; the others stay available for scripts
     show_hidden = p.get("hidden") == "1"
     sort = p.get("sort") or "fit"
     out, by_src = [], {"jobboard": 0, "local": 0, "large": 0, "small": 0}
@@ -762,20 +930,18 @@ def search_jobs(p):
         grp = VIA_GROUP.get(via, "large")
         if src != "all" and grp != src:
             continue
+        jm = job_modes(j)
+        if not modes.intersection(jm):
+            continue
         loc = f"{j.get('loc','')} {j.get('remote','')}"
-        is_remote = SS.is_remote_text(loc)
-        if W.excluded(loc, is_remote):
+        is_remote = "remote" in jm
+        if W.excluded(f"{loc} {j.get('title','')}", is_remote):
+            continue
+        if NOISE_TITLE.search(j.get("title") or "") or (not W.inc and OUTSIDE_TITLE.search(f"{j.get('title','')} {j.get('loc','')}")):
             continue
         in_city = W.include_hit(loc, is_remote) if W.inc else True
-        if remote_mode == "only":
-            if not is_remote:
-                continue
-        elif remote_mode == "exclude":
-            if is_remote and not in_city:
-                continue
-            if not in_city:
-                continue
-        elif W.inc and not (in_city or is_remote):
+        # a place filter keeps roles in that place, plus roles that can be done remotely when Remote is switched on
+        if W.inc and not in_city and not (is_remote and "remote" in modes):
             continue
         # nothing chosen = anywhere in the US and EU; remote roles tied to some other region are dropped
         if (not W.inc or (is_remote and not in_city)) and SS.region_of(loc) not in ("US", "EU", ""):
@@ -798,6 +964,11 @@ def search_jobs(p):
         sc = v["score"] + 2 * sum(1 for t in toks if t in hay)
         if W.inc and in_city:
             sc += 1
+        if via == "jobboard":                     # a board he added: first in line
+            sc += BOARD_BONUS
+            v["flags"] = list(v.get("flags") or []) + ["from your job boards"]
+        elif grp in ("large", "local", "small") and not TOPICAL.search(hay):
+            sc -= NOISE_PENALTY                   # off-topic title on an employer page: keeps page-guessing noise down the list
         v["score"] = sc
         v["in_city"] = in_city
         if sc < min_score:
@@ -805,17 +976,45 @@ def search_jobs(p):
         out.append(v)
         by_src[grp] += 1
     first = (lambda v: 0 if v.get("in_city") else 1) if W.inc else (lambda v: 0)
+    newest = lambda v: (v.get("first_seen") or v.get("posted") or "")[:10]
+    KEYS = {"fit": lambda v: v["score"], "title": lambda v: v["title"].lower(), "employer": lambda v: (v["employer"] or "").lower(), "loc": lambda v: (v["loc"] or "").lower(),
+            "mode": lambda v: MODE_ORDER.index(v["modes"][0]), "type": lambda v: ("jobboard", "local", "large", "small", "manual").index(v.get("group") or "large") if (v.get("group") or "large") in ("jobboard", "local", "large", "small", "manual") else 9,
+            "added": newest, "posted": lambda v: (v.get("posted") or "")[:10]}
     if sort == "new":
-        out.sort(key=lambda v: (first(v), [-ord(c) for c in v["first_seen"]], -v["score"]))
-    elif sort == "posted":
-        out.sort(key=lambda v: (first(v), [-ord(c) for c in (v["posted"] or "")], -v["score"]))
-    else:
-        out.sort(key=lambda v: (first(v), -v["score"], v["title"]))
+        sort = "added"
+    key = sort if sort in KEYS else "fit"
+    desc = (p.get("dir") or ("desc" if key in ("fit", "added", "posted") else "asc")) == "desc"
+    out.sort(key=newest, reverse=True)                      # ties: newest first ...
+    out.sort(key=lambda v: -v["score"])                     # ... then best fit ...
+    if key != "fit" or not desc:                            # ... then the column you chose (stable sorts keep the order above for equal values)
+        blank = [v for v in out if KEYS[key](v) in ("", None)] if key in ("title", "employer", "loc", "added", "posted") else []
+        bl = {id(v) for v in blank}
+        out = [v for v in out if id(v) not in bl]           # listings with nothing in that column always go last
+        out.sort(key=KEYS[key], reverse=desc)
+        out += blank
+    if W.inc and key == "fit":                              # places you asked for first, only when ordering by fit
+        out.sort(key=first)
+    dup_hidden = 0
+    if p.get("dedupe", "1") != "0":                          # same employer + same title in several places/boards: show the best one, say how many were folded in
+        seen, kept = {}, []
+        for v in out:
+            k = (_dk_emp(v.get("employer")), _dk_title(v.get("title"), v.get("employer")))
+            if k[1] and k in seen:
+                f = seen[k]
+                f["dupes"] = f.get("dupes", 0) + 1
+                if v.get("loc") and v["loc"] not in f.setdefault("dupe_locs", []) and v["loc"] != f.get("loc"):
+                    f["dupe_locs"].append(v["loc"])
+                dup_hidden += 1
+                continue
+            seen[k] = v
+            kept.append(v)
+        out = kept
+        by_src = {g: sum(1 for v in out if (v.get("group") or "large") == g) for g in by_src}
     total = len(out)
     in_city_n = sum(1 for v in out if v.get("in_city")) if W.inc else None
     off = int(p.get("offset") or 0)
     lim = min(int(p.get("limit") or 25), 100)
-    return {"total": total, "in_city": in_city_n, "jobs": out[off:off + lim], "offset": off, "where": W.describe(), "by_source": by_src}
+    return {"total": total, "in_city": in_city_n, "jobs": out[off:off + lim], "offset": off, "where": W.describe(), "by_source": by_src, "dupes_hidden": dup_hidden}
 
 
 # ------------------------------------------------------------------ job detail (description on demand)
@@ -931,6 +1130,55 @@ def job_detail(jid):
     return {"job": v, "description": ce["text"]}
 
 
+# ------------------------------------------------------------------ morning reading (newsletters and podcasts)
+STREAM_FILE = os.path.join(DATA_DIR, "stream.json")        # written only by stream_feeds.py
+STREAM_SCRIPT = os.path.join(HERE, "stream_feeds.py")
+STREAM = {"running": False, "last_try": 0.0, "error": ""}
+STREAM_STALE_HOURS = 12
+
+
+def stream_worker():
+    try:
+        p = subprocess.run([sys.executable, STREAM_SCRIPT], cwd=HERE, capture_output=True, text=True, timeout=240)
+        if p.returncode != 0:
+            raise RuntimeError((p.stderr or p.stdout or "feed script failed").strip()[-600:])
+        STREAM["error"] = ""
+        bad = [s for s in read_json(STREAM_FILE, {}).get("sources", []) if not s.get("ok")]
+        if bad:
+            log_error("Morning reading", "Some feeds did not load: " + "; ".join(f"{s['source']} ({s.get('error','')[:120]})" for s in bad), level="warn")
+    except Exception as e:
+        STREAM["error"] = "The last update failed. See the Error log."
+        log_error("Morning reading", f"{type(e).__name__}: {e}")
+    finally:
+        STREAM["running"] = False
+
+
+def start_stream():
+    with LOCK:
+        if STREAM["running"] or not os.path.isfile(STREAM_SCRIPT):
+            return {"running": STREAM["running"]}
+        STREAM["running"], STREAM["last_try"] = True, time.time()
+    threading.Thread(target=stream_worker, daemon=True).start()
+    return {"running": True}
+
+
+
+
+def stream_view():
+    """What the Today card shows; starts an update in the background when the file is old (at most hourly)."""
+    if not os.path.isfile(STREAM_SCRIPT):
+        return None
+    d = read_json(STREAM_FILE, {})
+    try:
+        age = time.time() - datetime.fromisoformat(d["fetched"]).timestamp()
+    except (KeyError, ValueError, TypeError):
+        age = None
+    if (age is None or age > STREAM_STALE_HOURS * 3600) and time.time() - STREAM["last_try"] > 3600:
+        start_stream()
+    return {"fetched": d.get("fetched", ""), "items": d.get("items", []), "running": STREAM["running"], "error": STREAM["error"],
+            "failed": [s.get("source", "") for s in d.get("sources", []) if not s.get("ok")]}
+
+
 # ------------------------------------------------------------------ today
 def week_days(n=7):
     base = datetime.now()
@@ -1007,16 +1255,28 @@ def build_today():
     tasks_done = [x for x in todos if x.get("done") and x.get("done_on") == t]
     tasks_later = sorted([x for x in todos if not x.get("done") and x.get("due", t) > t], key=lambda x: (x["due"], x.get("created", "")))
     notes_now = [n for n in HUB["notes"] if n.get("for", t) <= t and not n.get("dismissed") and (n.get("text") or "").strip()]
+    weekly = weekly_view(t)
     tmr = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
     note_tomorrow = next((n for n in HUB["notes"] if n.get("for") == tmr and not n.get("dismissed")), None)
     return {
-        "tasks_now": tasks_now, "tasks_done": tasks_done, "tasks_later": tasks_later, "notes_now": notes_now,
+        "tasks_now": tasks_now, "tasks_done": tasks_done, "tasks_later": tasks_later, "notes_now": notes_now, "weekly": weekly,
         "note_tomorrow": note_tomorrow, "tomorrow": tmr,
         "date": t, "goal": s.get("daily_goal", 3), "applied_today": len(applied_today),
         "queue": queue, "later": later, "fresh": fresh, "fresh_date": fresh_date, "deadlines": deadlines[:6],
         "bridging": bridging[:3], "week": [{"date": d, "n": per_day[d]} for d in days], "counts": counts,
-        "reminder": reminder, "scanner": scanner_info(), "errors_new": errors_new(),
+        "reminder": reminder, "scanner": scanner_info(), "errors_new": errors_new(), "stream": stream_view(),
     }
+
+
+def _next_search():
+    last = (HUB["settings"].get("search_last_run") or "")[:10]
+    if not last:
+        runs = state_cached().get("runs", []) if ats_scan else []
+        last = runs[-1]["date"] if runs else ""
+    try:
+        return (datetime.fromisoformat(last) + timedelta(days=7)).strftime("%Y-%m-%d")
+    except ValueError:
+        return ""
 
 
 def scanner_info():
@@ -1026,10 +1286,12 @@ def scanner_info():
     k = keys()
     return {"available": bool(ats_scan), "jobs": len(st["jobs"]) + len(extras_cached().get("jobs", {})), "boards": len(emp.get("boards", [])),
             "last_run": runs[-1]["date"] if runs else "", "scan": dict(SCAN), "dir": SCAN_DIR,
-            "web_engine": "Google" if k["google_key"] and k["google_cx"] else "DuckDuckGo", "ai_blurbs": bool(k["anthropic_key"]),
+            "web_engine": "Brave" if k["brave_key"] else "Google (Serper)" if k["serper_key"] else ("Google" if k["google_key"] and k["google_cx"] else "DuckDuckGo"), "ai_blurbs": bool(k["anthropic_key"]),
             "local_sites": len(all_local_sources()),
             "counts": {kd: sum(1 for r in HUB["resources"] if r.get("kind") == kd) for kd in ("board", "local", "large", "small")},
-            "small_last": HUB["settings"].get("small_last_check", ""), "small_auto": HUB["settings"].get("small_auto", True)}
+            "small_last": HUB["settings"].get("small_last_check", ""), "small_auto": HUB["settings"].get("small_auto", True),
+            "search_auto": HUB["settings"].get("search_auto", True), "search_last": (HUB["settings"].get("search_last_run") or (runs[-1]["date"] if runs else ""))[:10],
+            "search_next": _next_search()}
 
 
 # ------------------------------------------------------------------ actions
@@ -1057,11 +1319,30 @@ def do_mark(body):
                 m.pop("reason", None)
             if state == "declined":
                 m["reason"] = body.get("reason", "")
+                m["why"] = str(body.get("why") or "").strip()[:1000]
+                try:
+                    of = body.get("own_fit")
+                    m["own_fit"] = None if of in (None, "") else max(-4.0, min(12.0, round(float(of), 1)))
+                except (TypeError, ValueError):
+                    m["own_fit"] = None
+                sv = any_job_view(jid)
+                if sv:  # what the Hub thought at the moment you passed, so the two scores can be compared later
+                    m["snap"] = {"title": sv["title"], "employer": sv["employer"], "loc": sv["loc"], "hub_fit": sv["score"], "flags": (sv["flags"] or [])[:6],
+                                 "group": sv.get("group", ""), "mode": sv.get("mode_label", ""), "url": sv.get("url", "")}
+                m["passed_on"] = today()
+            else:
+                for k in ("own_fit", "why", "snap", "passed_on"):
+                    m.pop(k, None)
             HUB["marks"][jid] = m
         v = any_job_view(jid)
         log("mark", f"{state}: {v['employer'] + ' - ' + v['title'] if v else jid}")
         save_hub()
     sync_marks_to_state()
+    if state == "declined":
+        try:
+            FB.write_report(HUB, DATA_DIR, any_job_view)
+        except Exception as e:
+            log_error("Fit feedback", f"{type(e).__name__}: {e}", traceback.format_exc(), level="warn")
     return {"ok": True}
 
 
@@ -1115,6 +1396,55 @@ def do_manual_update(body):
                 save_hub()
                 return {"ok": True}
     raise ValueError("Unknown job")
+
+
+def _week_key(d):
+    y, w, _ = datetime.strptime(d[:10], "%Y-%m-%d").isocalendar()
+    return f"{y}-W{w:02d}"
+
+
+def weekly_view(t):
+    """Weekly tasks with where they stand this week: done (last_done falls in this ISO week), due (its weekday has come), or later this week."""
+    wk, wd = _week_key(t), datetime.strptime(t, "%Y-%m-%d").weekday()
+    out = []
+    for x in HUB.get("weekly_tasks", []):
+        done = bool(x.get("last_done")) and _week_key(x["last_done"]) == wk
+        day = x.get("weekday")
+        out.append(dict(x, done_this_week=done, due_now=(not done) and (day in (None, "") or int(day) <= wd)))
+    out.sort(key=lambda x: (x["done_this_week"], 0 if x["due_now"] else 1, x.get("weekday") if isinstance(x.get("weekday"), int) else 9, x.get("created", "")))
+    return out
+
+
+def do_weekly(b):
+    op = b.get("op")
+    with LOCK:
+        L = HUB["weekly_tasks"]
+        if op == "add":
+            text = (b.get("text") or "").strip()
+            if not text:
+                raise ValueError("Write what needs doing each week first")
+            wd = b.get("weekday")
+            L.append({"id": new_id("wk_"), "text": text[:300], "note": (b.get("note") or "")[:2000], "url": (b.get("url") or "").strip()[:500],
+                      "weekday": int(wd) if str(wd).isdigit() and 0 <= int(wd) <= 6 else None, "last_done": "", "created": today()})
+        else:
+            it = next((x for x in L if x["id"] == b.get("id")), None)
+            if not it:
+                raise ValueError("Unknown weekly task")
+            if op == "toggle":
+                it["last_done"] = "" if (it.get("last_done") and _week_key(it["last_done"]) == _week_key(today())) else today()
+            elif op == "edit":
+                for k in ("text", "note", "url"):
+                    if k in b:
+                        it[k] = (b[k] or "")[:2000]
+                if "weekday" in b:
+                    wd = b["weekday"]
+                    it["weekday"] = int(wd) if str(wd).isdigit() and 0 <= int(wd) <= 6 else None
+            elif op == "delete":
+                L.remove(it)
+            else:
+                raise ValueError("Unknown op")
+        save_hub()
+    return {"ok": True}
 
 
 def do_todo(b):
@@ -1228,18 +1558,25 @@ def put_section(name, data):
 
 
 # ------------------------------------------------------------------ scanning in the background
+def norm_tracks(t):
+    """Kinds of work: a list of cluster names (or one name) -> list of valid names."""
+    t = [t] if isinstance(t, str) else (t or [])
+    return [x for x in t if x in TRACKS]
+
+
 def scan_worker(city, remote, layers=None, q="", track=""):
     """Refresh. Sections: large employers (employer boards + their own pages), job boards (LinkedIn and Indeed through web search,
     plus the board pages), local employers (for the places chosen), small employers (also run on their own once a week)."""
     import argparse as ap
     layers = layers or {}
+    tracks = norm_tracks(track)
     on = lambda k: bool(layers.get(k, k != "small"))
     SCAN.update(running=True, phase="Starting", started=datetime.now().isoformat(timespec="seconds"),
                 finished=None, message="", error="", city=city, new=0)
     old_chi, old_ok = ats_scan.CHI, ats_scan.LOC_OK
     msgs = []
     try:
-        W = SS.Where(city)
+        W = where_for(city)
         if on("large"):
             SCAN["phase"] = "Large employers: scanning employer job boards"
             if W.inc:  # the scanner only needs the places to keep; exclusions are applied when you search
@@ -1269,7 +1606,7 @@ def scan_worker(city, remote, layers=None, q="", track=""):
         if on("boards"):
             SCAN["phase"] = "Job boards: LinkedIn and Indeed through web search"
             try:
-                msgs.append(run_web_layer(W, q, track))
+                msgs.append(run_web_layer(W, q, tracks))
             except Exception as e:
                 msgs.append(f"Web search failed: {type(e).__name__}: {e}")
                 log_error("Web search", f"{type(e).__name__}: {e}", traceback.format_exc())
@@ -1298,11 +1635,13 @@ def scan_worker(city, remote, layers=None, q="", track=""):
         SCAN["message"] = "\n".join(msgs)
         SCAN["phase"] = "Writing short summaries"
         try:
-            top = search_jobs({"city": city, "remote": "include" if remote else "exclude", "q": q, "track": track, "min": "3", "sort": "fit", "limit": "40"})
+            top = search_jobs({"city": city, "remote": "include" if remote else "exclude", "q": q, "track": tracks[0] if len(tracks) == 1 else "", "min": "3", "sort": "fit", "limit": "40"})
             start_blurbs([v["id"] for v in top["jobs"]])
         except Exception:
             traceback.print_exc()
         SCAN["phase"] = "Done"
+        with LOCK:
+            HUB["settings"]["search_last_run"] = datetime.now().isoformat(timespec="seconds")  # any refresh resets the weekly clock
     except Exception as e:
         SCAN["error"] = f"{type(e).__name__}: {e}"
         log_error("Search refresh", SCAN["error"], traceback.format_exc())
@@ -1315,28 +1654,43 @@ def scan_worker(city, remote, layers=None, q="", track=""):
             save_hub()
 
 
-def small_due():
+def search_due():
+    """True when the weekly search should run: automatic search is on, the last search was 7+ days ago, and the last automatic try was 12+ hours ago."""
     s0 = HUB["settings"]
-    if not s0.get("small_auto", True) or not ats_scan:
+    if not s0.get("search_auto", True) or not ats_scan:
         return False
-    if not any(r.get("kind") == "small" and (r.get("url") or "").startswith("http") and r.get("scan", True) for r in HUB["resources"]):
+
+    def age(ts):
+        try:
+            return (datetime.now() - datetime.fromisoformat(ts)).total_seconds() / 86400
+        except (ValueError, TypeError):
+            return None
+    last = s0.get("search_last_run") or ""
+    if not last:
+        runs = state_cached().get("runs", [])
+        last = runs[-1]["date"] if runs else ""
+    tried = age(s0.get("search_last_try") or "")
+    if tried is not None and tried < 0.5:
         return False
-    last = s0.get("small_last_check") or ""
-    try:
-        return not last or (datetime.now() - datetime.fromisoformat(last)).days >= 7
-    except ValueError:
-        return True
+    a = age(last)
+    return a is None or a >= 7
 
 
 def weekly_loop():
-    """Small employers get their own search once a week while the Hub is open (first check about a minute after it starts)."""
+    """One full search a week while the Hub is open (first check about a minute after it starts). Uses the Search section's saved settings."""
     time.sleep(60)
     while True:
         try:
-            if not SCAN["running"] and small_due():
-                start_scan("", True, {"small": True})
+            if not SCAN["running"] and search_due():
+                d = HUB["settings"].get("search_defaults") or {}
+                city = d["city"] if "city" in d else HUB["settings"].get("default_city", "")
+                with LOCK:
+                    HUB["settings"]["search_last_try"] = datetime.now().isoformat(timespec="seconds")
+                    log("scan", "Weekly search started automatically")
+                    save_hub()
+                start_scan(city, bool(d.get("remote", True)), {"boards": True, "local": True, "large": True, "small": True}, d.get("q", ""), d.get("tracks") or d.get("track", ""))
         except Exception as e:
-            log_error("Weekly small-employer check", f"{type(e).__name__}: {e}", traceback.format_exc())
+            log_error("Weekly search", f"{type(e).__name__}: {e}", traceback.format_exc())
         time.sleep(1800)
 
 
@@ -1352,7 +1706,8 @@ def start_scan(city, remote, layers=None, q="", track=""):
 
 
 def sources_view(q, city, track):
-    W = SS.Where(city)
+    W = where_for(city)
+    track = norm_tracks([x for x in (track or "").split(",") if x])
     stats = extras_cached().get("sources", {})
     local = []
     for s0 in SS.sources_for(W, all_local_sources()):
@@ -1483,6 +1838,10 @@ class Handler(BaseHTTPRequestHandler):
                     kk = keys()
                     out["settings"]["has_google"] = bool(kk["google_key"] and kk["google_cx"])
                     out["settings"]["has_ai"] = bool(kk["anthropic_key"])
+                    out["settings"]["has_serper"] = bool(kk["serper_key"])
+                    out["settings"]["has_brave"] = bool(kk["brave_key"])
+                    out["settings"]["brave_used"] = BRAVE.used()
+                    out["settings"]["brave_cap"] = BRAVE.cap()
                     return out
             if path == "/api/ping":
                 return {"hub": True}
@@ -1501,7 +1860,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/errors/count":
                 return {"new": errors_new()}
             if path == "/api/res/status":
-                return {"src_stats": extras_cached().get("sources", {}), "small_last": HUB["settings"].get("small_last_check", ""), "small_auto": HUB["settings"].get("small_auto", True)}
+                return {"src_stats": extras_cached().get("sources", {}), "small_last": HUB["settings"].get("small_last_check", ""), "small_auto": HUB["settings"].get("small_auto", True), "search_auto": HUB["settings"].get("search_auto", True)}
             if path == "/api/sources":
                 return sources_view(q.get("q", ""), q.get("city", ""), q.get("track", ""))
             if path == "/api/blurbs/status":
@@ -1511,6 +1870,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/boards":
                 emp = read_json(ats_scan.EMP, {"boards": []}) if ats_scan else {"boards": []}
                 return {"boards": [{"name": b["name"], "ats": b["ats"], "n": b.get("n", 0), "watch": bool(b.get("watch"))} for b in emp.get("boards", [])]}
+            if path == "/api/events":
+                return EV.load(DATA_DIR, SS.http_get, force=False)
             if path == "/api/activity":
                 return {"activity": HUB["activity"][-60:][::-1]}
             raise NoEndpoint(path)
@@ -1518,6 +1879,12 @@ class Handler(BaseHTTPRequestHandler):
             return do_custom(body)
         if path == "/api/errors/resolve":
             return resolve_error(str(body.get("id", "")), str(body.get("status", "")), body.get("note", ""))
+        if path == "/api/events/refresh":
+            return EV.load(DATA_DIR, SS.http_get, force=True)
+        if path == "/api/stream/refresh":
+            return start_stream()
+        if path == "/api/weekly":
+            return do_weekly(body)
         if path == "/api/todo":
             return do_todo(body)
         if path == "/api/note":
@@ -1534,7 +1901,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/manual":
             return do_manual(body)
         if path == "/api/scan":
-            return start_scan(body.get("city", ""), bool(body.get("remote", True)), body.get("layers") or {}, body.get("q", ""), body.get("track", ""))
+            return start_scan(body.get("city", ""), bool(body.get("remote", True)), body.get("layers") or {}, body.get("q", ""), body.get("tracks") or body.get("track", ""))
         if path == "/api/errors/log":
             log_error(str(body.get("area") or "page")[:80], body.get("message") or "Unknown error", body.get("detail") or "", "warn" if body.get("level") == "warn" else "error", "page")
             return {"ok": True}

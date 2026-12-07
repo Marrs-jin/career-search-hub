@@ -2,15 +2,13 @@
 /* Daily Hub front end, part 1: helpers, Today, Search. Part 2 (Records, Goals, Resources, How it works) is views.js.
    All text from job sites is inserted with textContent (never innerHTML), so a listing cannot inject markup. */
 
-/* The six clusters are an example career map. Edit this list (and the matching TRACKS in hub.py) to describe your own targets.
-   `resume` must match a name in Settings > resume_versions (data/hub.json). */
 const CLUSTERS = [
   { name: "Advisory/Consultant", resume: "Strategy", gives: "A recommendation to a client, then you move on to the next problem.", titles: "Responsible-AI consultant, social-impact strategy consultant, tech-and-society advisor" },
-  { name: "Think Tanks", resume: "Standard", gives: "A policy design at a shop whose recommendations can become reality; an aligned team carries it out.", titles: "Policy analyst or fellow, policy entrepreneur, AI policy advisor" },
+  { name: "Think Tanks", resume: "Standard", gives: "A policy design at a shop whose recommendations have a real chance of becoming reality; an aligned team carries it out.", titles: "Policy analyst or fellow at an influence-oriented shop, policy entrepreneur, AI policy advisor in a company or government office" },
   { name: "AI Governance", resume: "AI-Policy", gives: "An ongoing AI-risk or AI-policy function inside an organization.", titles: "AI governance lead or policy manager, AI risk strategist, government AI advisor" },
-  { name: "Modeling", resume: "Data", gives: "A model that decision-makers use, built with them sitting next to you.", titles: "Policy or systems modeler embedded with decision-makers; computational social scientist" },
-  { name: "0-to-1 Launch", resume: "Standard", gives: "Something new stood up from nothing to launched, and you help make it real. Other clusters end at a recommendation or an analysis; this one owns the start of the build, then hands it off.", titles: "Program strategist for new initiatives, AI strategy lead, early-stage chief of staff" },
-  { name: "Urban Systems", resume: "Urban", gives: "High-level questions about how a city works (how much green space it needs).", titles: "Urban strategist or city innovation lead, mobility strategy analyst" }
+  { name: "Modeling", resume: "Data", gives: "A model that decision-makers use, built with them sitting next to you.", titles: "Policy or systems modeler embedded with decision-makers; stretch: computational social scientist, operations research analyst" },
+  { name: "0-to-1 Launch", resume: "Standard", gives: "Something new stood up from nothing to launched, and you help make it real. Other clusters end at a recommendation or an analysis; this one owns the start of the build, then hands it off.", titles: "Program strategist for new initiatives, AI strategy lead; stretch: early-stage chief of staff, AI solutions architect" },
+  { name: "Urban Systems", resume: "Urban", gives: "High-level questions about how a city works (how much green space it needs). Parked as a test: you have little experience here and may not like it.", titles: "Urban strategist or city innovation lead, mobility strategy analyst; stretch: urban data analyst, civic-tech program lead" }
 ];
 const EXTRA_TAGS = ["Short-term / Income", "Other"];  // tags, not clusters: income gigs and anything that fits no cluster
 const TRACKS = CLUSTERS.map((c) => c.name);
@@ -29,8 +27,8 @@ function trackPicker(init, onChange) {
 const OPEN_ST = ["Applied", "Interview", "Offer"], WAIT_ST = ["Waitlisted", "Watching"], CLOSED_ST = ["Rejected", "Withdrawn"];
 const ALL_ST = [...OPEN_ST, ...WAIT_ST, ...CLOSED_ST];
 const S = { hub: null, today: null, tab: "today", lastDone: 0, scanTimer: null,
-  search: { p: { city: "", remote: "include", q: "", track: "", min: "3", show: "undecided", sort: "fit", src: "all" }, data: null, sel: 0, loading: false, limit: 25, layers: { boards: true, local: true, large: true, small: false }, writing: false },
-  rec: { group: "all", q: "", track: "", view: localStorage.getItem("hub.recview") || "board", showAllClosed: false } };
+  search: { p: { city: "", modes: "inperson,hybrid,remote,unstated", min: "3", sort: "fit", dir: "desc", src: "all", dedupe: "1" }, s: null, data: null, sel: 0, loading: false, limit: 50, writing: false },
+  rec: { group: "all", q: "", track: "", view: localStorage.getItem("hub.recview") || "board", showAllClosed: false, sort: JSON.parse(localStorage.getItem("hub.recsort") || "null") || { open: "new", waitlist: "new", closed: "new" } } };
 
 /* ---------- tiny DOM helpers ---------- */
 function h(tag, attrs, ...kids) {
@@ -131,14 +129,22 @@ async function queueJob(id, quiet) { try { await api("/api/mark", "POST", { id, 
 async function laterJob(id) { try { await api("/api/mark", "POST", { id, state: "snoozed" }); toast("Moved to tomorrow"); await refreshAll(); } catch (e) { fail(e); } }
 async function futureJob(id) { try { await api("/api/mark", "POST", { id, state: "later" }); toast("Saved for later"); await refreshAll(); } catch (e) { fail(e); } }
 async function clearJob(id) { try { await api("/api/mark", "POST", { id, state: "clear" }); toast("Removed from the plan"); await refreshAll(); } catch (e) { fail(e); } }
-async function passJob(id, reason = "") { try { await api("/api/mark", "POST", { id, state: "declined", reason }); toast("Passed. It won't show up again."); await refreshAll(); } catch (e) { fail(e); } }
+async function passJob(id, reason = "", own_fit = "", why = "") { try { await api("/api/mark", "POST", { id, state: "declined", reason, own_fit, why }); toast(own_fit !== "" || why ? "Passed. Your score and note are saved for the next search." : "Passed. It won't show up again."); await refreshAll(); } catch (e) { fail(e); } }
 
 const REASONS = ["Pay is below my floor", "Too senior or asks too many years", "Wrong kind of work", "Already closed", "Defense or mission concern", "Not in a city I want"];
 function declineModal(v) {
   let pick = ""; const other = h("input", { placeholder: "Or write your own reason", "aria-label": "Other reason" });
   const btns = REASONS.map((r) => h("button", { type: "button", "aria-pressed": "false", onclick: (e) => { pick = r; btns.forEach((b) => b.setAttribute("aria-pressed", String(b === e.currentTarget))); other.value = ""; } }, r));
-  openModal("Not for me", h("div", { style: "display:grid;gap:12px" }, h("div", { class: "muted small" }, v.employer + ": " + v.title + ". Your reason helps the next search skip similar listings."), h("div", { class: "pick" }, btns), other),
-    [h("button", { class: "btn", onclick: closeLayer }, "Cancel"), h("button", { class: "btn primary", onclick: async () => { closeLayer(); await passJob(v.id, other.value.trim() || pick); } }, "Pass on it")]);
+  const hubFit = v.score === null || v.score === undefined ? null : v.score;
+  const word = h("span", { class: "muted small", style: "margin-left:8px" });
+  const own = h("input", { type: "number", min: -4, max: 12, step: 1, placeholder: hubFit === null ? "e.g. 3" : String(hubFit), "aria-label": "Your own fit score", style: "width:90px", oninput: () => { word.textContent = own.value === "" ? "" : fitWord(+own.value); } });
+  const why = h("textarea", { rows: 3, placeholder: "Why? e.g. the title sounds senior but it is really analyst work; this employer is a bad fit even though the keywords match", "aria-label": "Why" });
+  openModal("Not for me", h("div", { style: "display:grid;gap:12px" },
+    h("div", { class: "muted small" }, v.employer + ": " + v.title + ". Everything below is optional; it is saved and used when the next search is tuned."),
+    h("div", { class: "pick" }, btns), other,
+    h("div", { class: "field" }, h("span", {}, "What fit score would you give it? (the Hub said " + (hubFit === null ? "nothing" : hubFit + ", " + fitWord(hubFit)) + ")"), h("div", {}, own, word), h("div", { class: "hint" }, "Same scale as the number on the card: 6 and up strong, 4–5 good, 2–3 possible, below 2 weak.")),
+    field("Explain, if you like", why)),
+    [h("button", { class: "btn", onclick: closeLayer }, "Cancel"), h("button", { class: "btn primary", onclick: async () => { closeLayer(); await passJob(v.id, other.value.trim() || pick, own.value, why.value.trim()); } }, "Pass on it")]);
 }
 function applyModal(v) {
   const rv = (S.hub.settings.resume_versions || []);
@@ -203,7 +209,7 @@ async function showJob(id) {
 }
 
 /* ---------- Today ---------- */
-async function loadToday() { S.today = await api("/api/today"); renderToday(); updateChrome(); if (S.tab === "search" && !S.today.scanner.scan.running) paintScanBox(S.today.scanner.scan); }
+async function loadToday() { S.today = await api("/api/today"); if (S.tab === "reading") renderReading(); else renderToday(); updateChrome(); if (S.tab === "search" && !S.today.scanner.scan.running) paintScanBox(S.today.scanner.scan); }
 function orbit(goal, done) {
   const R = 88, C = 2 * Math.PI * R, cx = 116, cy = 116, n = Math.max(1, goal);
   const svg = sv("svg", { viewBox: "0 0 232 232", role: "img", "aria-label": done + " of " + goal + " applications today" });
@@ -278,6 +284,65 @@ function taskCard(t) {
       t.carried ? h("div", { class: "chips", style: "margin-top:4px" }, h("span", { class: "chip" }, "Carried over from " + niceDate(t.due))) : null),
     h("div", { class: "chips" }, t.done ? null : h("button", { class: "btn sm ghost", onclick: () => todoCall({ op: "edit", id: t.id, due: tmr }, "Moved to tomorrow") }, "Tomorrow"), h("button", { class: "btn sm ghost", onclick: () => todoModal(t) }, "Edit")));
 }
+/* ---------- Weekly tasks (Dec 2, 2026) ---------- */
+const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+async function weeklyCall(body, msg) { try { await api("/api/weekly", "POST", body); if (msg) toast(msg); S.hub = await api("/api/hub"); await loadToday(); if (S.tab === "goals") await renderGoals(); } catch (e) { fail(e); } }
+function weeklyModal(t) {
+  const text = h("input", { value: t ? t.text : "", maxlength: 300 }), note = h("textarea", {}), url = h("input", { type: "url", value: t ? t.url || "" : "", placeholder: "https://" }),
+    day = h("select", {}, h("option", { value: "" }, "Any day this week"), ...WEEKDAYS.map((d, i) => h("option", { value: String(i) }, "From " + d)));
+  note.value = t ? t.note || "" : "";
+  day.value = t && Number.isInteger(t.weekday) ? String(t.weekday) : "";
+  openModal(t ? "Edit weekly task" : "Add a weekly task", h("div", { style: "display:grid;gap:12px" }, field("What", text), field("Link (optional)", url), field("Details", note), field("Shows up", day)),
+    [t ? h("button", { class: "btn soft-danger", onclick: async () => { closeLayer(); await weeklyCall({ op: "delete", id: t.id }, "Removed"); } }, "Delete") : null, h("span", { style: "flex:1" }),
+     h("button", { class: "btn", onclick: closeLayer }, "Cancel"),
+     h("button", { class: "btn primary", onclick: async () => { if (!text.value.trim()) return; closeLayer(); await weeklyCall(t ? { op: "edit", id: t.id, text: text.value.trim(), note: note.value, url: url.value, weekday: day.value } : { op: "add", text: text.value.trim(), note: note.value, url: url.value, weekday: day.value }, "Saved"); } }, "Save")]);
+}
+function weeklyCard(T) {
+  const L = T.weekly || [], open = L.filter((x) => !x.done_this_week), done = L.filter((x) => x.done_this_week);
+  const row = (x) => h("article", { class: "card task" + (x.done_this_week ? " done" : "") },
+    h("input", { type: "checkbox", checked: !!x.done_this_week, "aria-label": "Done this week: " + x.text, onchange: () => weeklyCall({ op: "toggle", id: x.id }) }),
+    h("div", { class: "tx" }, h("strong", {}, x.text), x.url ? h("div", { class: "small" }, h("a", { href: x.url, target: "_blank", rel: "noopener" }, x.url.length > 70 ? x.url.slice(0, 70) + "…" : x.url)) : null, x.note ? h("div", { class: "small muted" }, x.note) : null,
+      h("div", { class: "chips", style: "margin-top:4px" }, h("span", { class: "chip" }, Number.isInteger(x.weekday) ? "From " + WEEKDAYS[x.weekday] : "Any day"), x.due_now && !x.done_this_week ? h("span", { class: "chip warn" }, "Due this week") : null)),
+    h("div", { class: "chips" }, h("button", { class: "btn sm ghost", onclick: () => weeklyModal(x) }, "Edit")));
+  const box = h("div", { class: "card weekly" }, h("h3", {}, "Weekly tasks"), h("p", { class: "small muted", style: "margin:0 0 8px" }, "Things to do once each week. Ticking one clears it until next Monday."));
+  if (!L.length) box.append(h("div", { class: "muted small" }, "Nothing yet."));
+  open.forEach((x) => box.append(row(x)));
+  if (done.length) box.append(h("details", { class: "donetasks" }, h("summary", {}, done.length + " done this week"), ...done.map(row)));
+  const winp = h("input", { placeholder: "Add a weekly task (read a newsletter, check a board)", "aria-label": "Add a weekly task", maxlength: 300 });
+  const wgo = async () => { const t = winp.value.trim(); if (!t) { winp.focus(); return; } winp.value = ""; await weeklyCall({ op: "add", text: t, note: "", url: "", weekday: "" }, "Added to the weekly tasks"); };
+  winp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); wgo(); } });
+  box.append(h("div", { class: "addrow", style: "margin-top:10px" }, winp, h("button", { class: "btn sm primary", onclick: wgo }, "Add weekly task")));
+  return box;
+}
+
+let streamTimer, streamWaits = 0;
+function streamCard(T) {
+  const M = T.stream, now = Date.now(), openSet = streamCard.open || (streamCard.open = new Set());
+  const box = h("div", { class: "card stream" });
+  const update = async () => { try { await api("/api/stream/refresh", "POST", {}); streamWaits = 0; await loadToday(); } catch (e) { fail(e); } };
+  const when = M.fetched ? new Date(M.fetched).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "never";
+  box.append(h("div", { class: "streamtop" }, h("span", { class: "small muted", "aria-live": "polite" }, M.running ? "Updating…" : "Updated " + when),
+    h("button", { class: "btn sm", disabled: !!M.running, onclick: update }, "Update now")));
+  if (M.error) box.append(h("div", { class: "small muted" }, M.error));
+  if (M.failed.length) box.append(h("div", { class: "small muted" }, "Did not load: " + M.failed.join(", ")));
+  const groups = new Map();
+  M.items.forEach((i) => { if (!groups.has(i.source)) groups.set(i.source, []); groups.get(i.source).push(i); });
+  const isNew = (i) => now - Date.parse(i.date) < 48 * 3600 * 1000;
+  const row = (i) => h("div", { class: "streamrow" },
+    h("div", {}, i.link && /^https?:/.test(i.link) ? h("a", { href: i.link, target: "_blank", rel: "noopener noreferrer", title: i.summary || "" }, i.title) : h("span", {}, i.title)),
+    h("div", { class: "small muted" }, niceDate(i.date) + " · " + i.type, isNew(i) ? h("span", { class: "chip warn", style: "margin-left:6px" }, "New") : null));
+  groups.forEach((list, name) => {
+    const g = h("div", { class: "streamgroup" }, h("strong", {}, name), ...list.slice(0, 2).map(row));
+    if (list.length > 2) g.append(h("details", { open: openSet.has(name), ontoggle: (e) => { if (e.target.open) openSet.add(name); else openSet.delete(name); } }, h("summary", { class: "small" }, (list.length - 2) + " more"), ...list.slice(2).map(row)));
+    box.append(g);
+  });
+  if (!groups.size) box.append(h("div", { class: "muted small" }, M.running ? "Fetching the feeds for the first time." : "Nothing in the last 14 days."));
+  clearTimeout(streamTimer);
+  if (M.running && streamWaits++ < 40) streamTimer = setTimeout(() => { const a = document.activeElement; if ((S.tab === "today" || S.tab === "reading") && !(a && /INPUT|TEXTAREA|SELECT/.test(a.tagName))) loadToday().catch(fail); }, 6000);
+  return box;
+}
+
+
 function smallMovesCard(T, where) {
   const again = where === "goals" ? renderGoals : loadToday;
   return h("div", { class: "card smallmoves" }, h("h3", {}, "Small moves"),
@@ -301,6 +366,18 @@ function tomorrowCard(T) {
     addTodoRow(T.tomorrow, "Add a to-do for tomorrow", "Add"),
     lst.children.length ? lst : null, h("div", { class: "small", style: "margin:10px 0 4px;font-weight:600" }, "Notes"), note, h("div", {}, saved));
 }
+function renderReading() {
+  const T = S.today, el = clear($("#v-reading"));
+  el.append(h("div", { class: "section-head" }, h("h2", {}, "Morning reading"), h("span", { class: "muted small" }, "Newsletters and podcasts")));
+  if (T.stream) el.append(streamCard(T));
+  if (!T.stream) el.append(h("div", { class: "empty" }, h("strong", {}, "Nothing to read yet"), "The newsletter and podcast stream has not been set up."));
+}
+function readBox(T) {
+  const fresh = ((T.stream && T.stream.items) || []).filter((i) => Date.now() - Date.parse(i.date) < 48 * 3600 * 1000).length;
+  return h("a", { class: "card readbox", href: "#reading", target: "_blank", rel: "noopener", title: "Opens in a new tab" },
+    h("h3", {}, "Morning reading"), h("div", { class: "small muted" }, "Newsletters and podcasts"),
+    h("div", { class: "small", style: "margin-top:6px" }, (fresh ? fresh + " new in the last 2 days · " : "") + "Open in a new tab \u2197"));
+}
 function renderToday() {
   const T = S.today, el = clear($("#v-today"));
   const d = new Date();
@@ -316,10 +393,11 @@ function renderToday() {
   if (q.length) q.forEach((v, i) => plan.append(planCard(v, i)));
   else if (!(T.tasks_now || []).length) plan.append(h("div", { class: "empty" }, h("strong", {}, "Your plan is empty"), "Add listings from the fresh finds below, or search for new ones.", h("div", { style: "margin-top:10px" }, h("button", { class: "btn primary", onclick: () => go("search") }, "Open search"))));
   plan.append(addTodoRow(T.date, "Add a task to today's plan (call someone, write a letter, study)", "Add task"));
+  if ((T.weekly || []).length) plan.append(weeklyCard(T));
   if ((T.tasks_done || []).length) plan.append(h("details", { class: "donetasks" }, h("summary", {}, T.tasks_done.length + " task" + (T.tasks_done.length === 1 ? "" : "s") + " done today"), ...T.tasks_done.map((t) => taskCard(t))));
   const fresh = h("div", { class: "card" });
   if (T.fresh.length) T.fresh.forEach((v) => fresh.append(h("div", { class: "find" }, h("div", {}, h("div", { class: "t" }, h("a", { href: "#", style: "color:inherit;text-decoration:none", onclick: (e) => { e.preventDefault(); showJob(v.id); } }, v.title)), h("div", { class: "s" }, jobLine(v)), v.blurb ? h("div", { class: "blurb" }, v.blurb.text) : null, h("div", { style: "margin-top:4px" }, fitMeter(v.score))),
-    h("div", { class: "chips" }, h("button", { class: "btn sm primary", onclick: () => queueJob(v.id) }, "Add to plan"), h("button", { class: "btn sm ghost", onclick: () => passJob(v.id) }, "Pass")))));
+    h("div", { class: "chips" }, h("button", { class: "btn sm primary", onclick: () => queueJob(v.id) }, "Add to plan"), h("button", { class: "btn sm ghost", onclick: () => declineModal(v) }, "Pass")))));
   else fresh.append(h("div", { class: "empty", style: "border:0" }, h("strong", {}, "No fresh finds yet"), "Run a refresh from the Search tab to pull current openings."));
   const laterBox = h("div", { class: "card" });
   if ((T.later || []).length) T.later.forEach((v) => laterBox.append(h("div", { class: "find" }, h("div", {}, h("div", { class: "t" }, h("a", { href: "#", style: "color:inherit;text-decoration:none", onclick: (e) => { e.preventDefault(); showJob(v.id); } }, v.title)), h("div", { class: "s" }, jobLine(v) + (v.deadline ? " · closes " + niceDate(v.deadline) : ""))),
@@ -332,6 +410,7 @@ function renderToday() {
   const comingUp = T.deadlines.filter((x) => { const n = dayDiff(x.date); return n === null || n >= 0; }); // a date that has gone by drops off
   const week = h("div", { class: "week", role: "img", "aria-label": "Applications over the last 7 days" }, T.week.map((w) => h("div", { title: niceDate(w.date) + ": " + w.n }, h("i", { class: w.n ? "" : "zero", style: "height:" + (w.n ? 8 + (w.n / mx) * 40 : 3) + "px" }), new Date(w.date + "T00:00").toLocaleDateString(undefined, { weekday: "narrow" }))));
   const side = h("div", { class: "side" },
+    T.stream ? readBox(T) : null,
     tomorrowCard(T),
     h("div", { class: "card" }, h("h3", {}, "Where things stand"), h("div", { class: "tiles" },
       h("button", { class: "tile open", onclick: () => { S.rec.group = "open"; go("records"); } }, h("b", { class: "num" }, String(c.open)), h("span", {}, "open")),
@@ -345,53 +424,96 @@ function renderToday() {
 }
 
 /* ---------- Search ---------- */
-const RM = [["include", "Include remote"], ["only", "Only remote"], ["exclude", "Hide remote"]];
-const SHOWS = [["undecided", "New"], ["saved", "Queued"], ["later", "Later"], ["declined", "Passed"], ["applied", "Applied"], ["all", "All"]];
-const SRCS = [["all", "All"], ["jobboard", "Job boards"], ["local", "Local employers"], ["large", "Large employers"], ["small", "Small employers"]];
+const MODES = [["inperson", "In person"], ["hybrid", "Hybrid"], ["remote", "Remote"], ["unstated", "Not stated"]];
+const SRCS = [["all", "All"], ["jobboard", "Job board"], ["local", "Local"], ["large", "Large"], ["small", "Small"]];
 const GROUP_LABEL = { jobboard: "Job board", local: "Local employer", large: "Large employer", small: "Small employer" };
 const normTerm = (x) => x.trim().replace(/^[-−–—!]+\s*/, "-").toLowerCase();
 const whereTerms = (s) => (s || "").split(/[;,]/).map((x) => x.trim()).filter(Boolean);
 function whereText(w) {
   if (!w) return "";
-  const a = w.include.length ? "Looking in " + w.include.join(", ") : "Looking anywhere in the US and EU";
+  const a = w.include.length ? "In person or hybrid roles in " + w.include.join(", ") : "Looking anywhere in the US and EU";
   return a + (w.exclude.length ? ", leaving out " + w.exclude.join(", ") : "");
+}
+function initSearch() {
+  const st = S.hub.settings, d = st.search_defaults || {};
+  S.search.s = { city: "city" in d ? d.city : st.default_city || "", q: d.q || "", tracks: Array.isArray(d.tracks) ? d.tracks.slice() : d.track ? [d.track] : [], remote: d.remote !== false, layers: Object.assign({ boards: true, local: true, large: true, small: false }, d.layers || {}) };
+}
+let sT;
+function saveSearch() {  // what is on screen is what the weekly search uses
+  clearTimeout(sT);
+  sT = setTimeout(async () => {
+    const x = S.search.s, body = { search_defaults: { city: x.city, q: x.q, tracks: x.tracks, remote: x.remote, layers: x.layers } };
+    try { await api("/api/hub/settings", "PUT", body); Object.assign(S.hub.settings, body); } catch (e) { fail(e); }
+  }, 600);
+}
+/* place picker: chips cycle include / leave out / off; the box (optional) takes any place */
+function wherePicker(obj, { box, onchange }) {
+  const cityState = (c) => { const t = whereTerms(obj.city).map(normTerm); return t.includes(c.toLowerCase()) ? "in" : t.includes("-" + c.toLowerCase()) ? "out" : "off"; };
+  const chips = h("div", { class: "pick" });
+  let input = null;
+  const paint = () => clear(chips).append(...(S.hub.settings.cities || []).map((c) => {
+    const st = cityState(c);
+    return h("button", { class: st === "out" ? "out" : "", "aria-pressed": String(st === "in"), title: "Click once to include, again to leave it out, again to clear", onclick: () => {
+      const now = cityState(c);
+      let t = whereTerms(obj.city).filter((x) => { const n = normTerm(x); return n !== c.toLowerCase() && n !== "-" + c.toLowerCase(); });
+      if (now === "off") t.push(c); else if (now === "in") t.push("-" + c);
+      obj.city = t.join(", "); if (input) input.value = obj.city; paint(); onchange();
+    } }, (st === "out" ? "− " : "") + c);
+  }));
+  paint();
+  if (box) input = h("input", { value: obj.city, placeholder: "New York, London, -Boston  (blank = US + EU)", "aria-label": "Where", oninput: (e) => { obj.city = e.target.value; paint(); onchange(); } });
+  return h("div", { style: "display:grid;gap:6px" }, input, chips);
+}
+function collapse(key, title, sub, ...kids) {
+  let open = true; try { open = localStorage.getItem("hub.sec." + key) !== "0"; } catch (e) { /* storage blocked: stay open */ }
+  const d = h("details", { class: "resgroup", open }, h("summary", {}, h("span", { class: "gname" }, title), sub), ...kids);
+  d.addEventListener("toggle", () => { try { localStorage.setItem("hub.sec." + key, d.open ? "1" : "0"); } catch (e) { /* ignore */ } });
+  return d;
+}
+function searchSub() {
+  const i = S.today ? S.today.scanner : null; if (!i) return null;
+  return h("span", { class: "muted small", id: "searchsub" }, "Last search " + (i.search_last ? niceDate(i.search_last) : "never") + (i.search_auto === false ? " · automatic weekly search is off" : i.search_next ? " · next automatic search " + (dayDiff(i.search_next) <= 0 ? "when the Hub is open" : niceDate(i.search_next)) : ""));
 }
 function renderSearch() {
   const el = clear($("#v-search")), P = S.search.p;
-  if (!P.city && !S.search.init) { P.city = S.hub.settings.default_city || ""; S.search.init = true; }
-  let paintChips = () => {};
-  const city = h("input", { id: "f-city", value: P.city, placeholder: "New York, London, -Remote  (blank = US + EU)", "aria-label": "Where", oninput: (e) => { P.city = e.target.value; paintChips(); debounced(); } });
-  const q = h("input", { value: P.q, placeholder: "e.g. policy analyst, simulation, resilience", "aria-label": "What", oninput: (e) => { P.q = e.target.value; debounced(); } });
-  const cityState = (c) => { const t = whereTerms(P.city).map(normTerm); return t.includes(c.toLowerCase()) ? "in" : t.includes("-" + c.toLowerCase()) ? "out" : "off"; };
-  const cityChips = h("div", { class: "pick" });
-  paintChips = () => clear(cityChips).append(...(S.hub.settings.cities || []).map((c) => {
-    const st = cityState(c);
-    return h("button", { class: st === "out" ? "out" : "", "aria-pressed": String(st === "in"), title: "Click once to include, again to leave it out, again to clear", onclick: () => {
-      const now = cityState(c); // read the box as it is now, not as it was when the chips were drawn
-      let t = whereTerms(P.city).filter((x) => { const n = normTerm(x); return n !== c.toLowerCase() && n !== "-" + c.toLowerCase(); });
-      if (now === "off") t.push(c); else if (now === "in") t.push("-" + c);
-      P.city = t.join(", "); renderSearch(); runSearch();
-    } }, (st === "out" ? "− " : "") + c);
-  }));
-  paintChips();
-  const trackChips = h("div", { class: "pick" }, TRACKS.map((t) => h("button", { "aria-pressed": String(P.track === t), onclick: () => { P.track = P.track === t ? "" : t; renderSearch(); runSearch(); } }, t)));
+  if (!S.search.init) { initSearch(); S.search.init = true; }
+  const X = S.search.s;
   const seg = (opts, key) => h("div", { class: "seg", role: "group" }, opts.map(([v, t]) => h("button", { "aria-pressed": String(P[key] === v), onclick: () => { P[key] = v; renderSearch(); runSearch(); } }, t)));
-  const sc = S.today ? S.today.scanner : null;
-  const filters = h("div", { class: "card filters" },
-    h("div", { class: "row top" }, h("div", { class: "grow field" }, h("span", {}, "Where"), city, cityChips, h("div", { class: "hint" }, "Leave blank for anywhere in the US and EU. Put a minus in front to leave a place out: ", h("code", {}, "New York, London, -Remote"), ".")), h("div", { class: "grow field" }, h("span", {}, "What"), q)),
-    h("div", { class: "field" }, h("span", {}, "Kind of work"), trackChips),
-    h("div", { class: "row" }, h("div", { class: "field" }, h("span", {}, "Remote roles"), seg(RM, "remote")), h("div", { class: "field" }, h("span", {}, "Show"), seg(SHOWS, "show")), h("div", { class: "field" }, h("span", {}, "Found by"), seg(SRCS, "src")),
-      field("Minimum fit", select([["-99", "Any"], ["2", "Possible+"], ["3", "Decent+"], ["4", "Good+"], ["6", "Strong only"]], P.min, { onchange: (e) => { P.min = e.target.value; runSearch(); } })),
-      field("Sort by", select([["fit", "Best fit"], ["new", "Newest here"], ["posted", "Posted date"]], P.sort, { onchange: (e) => { P.sort = e.target.value; runSearch(); } }))),
-    h("div", { class: "scanbox", id: "scanbox" }));
-  el.append(h("div", { class: "section-head" }, h("h2", {}, "Active Jobs and Search"), h("button", { class: "btn sm", onclick: () => manualModal() }, "Add a job by hand")), filters, h("div", { id: "resbox", role: "listbox", "aria-label": "Search results" }));
-  paintScanBox(sc ? sc.scan : { running: false });
+  /* ---- Search ---- */
+  const trackChips = h("div", { class: "pick" }, TRACKS.map((t) => h("button", { "aria-pressed": String(X.tracks.includes(t)), onclick: () => { X.tracks = X.tracks.includes(t) ? X.tracks.filter((x) => x !== t) : [...X.tracks, t]; saveSearch(); renderSearch(); } }, t)));
+  const q = h("input", { value: X.q, placeholder: "e.g. policy analyst, simulation, resilience", "aria-label": "Keywords", oninput: (e) => { X.q = e.target.value; saveSearch(); } });
+  const rem = h("input", { type: "checkbox", checked: X.remote, onchange: (e) => { X.remote = e.target.checked; saveSearch(); } });
+  const info = S.today ? S.today.scanner : { counts: {} }, cn = info.counts || {};
+  const LAYERS = [["boards", "Job boards", "LinkedIn and Indeed through web search, plus " + (cn.board || 0) + " board pages"], ["local", "Local employers", (cn.local || 0) + " local sites, only for the places below"],
+    ["large", "Large employers", (info.boards || 0) + " employer job boards and " + (cn.large || 0) + " career pages"], ["small", "Small employers", (cn.small || 0) + " pages (the weekly search always includes them)"]];
+  const layerRow = h("div", { class: "pick layerpick", role: "group", "aria-label": "Boards to search" }, LAYERS.map(([k, t, d]) => h("button", { class: "lp", title: d, "aria-pressed": String(X.layers[k]), onclick: () => { X.layers[k] = !X.layers[k]; saveSearch(); renderSearch(); } }, t)));
+  const searchCard = h("div", { class: "card filters" },
+    h("div", { class: "field" }, h("span", {}, "Boards to search"), layerRow, h("div", { class: "hint" }, LAYERS.filter(([k]) => X.layers[k]).map(([k, t, d]) => t + ": " + d).join(". ") || "Switch at least one on.")),
+    h("div", { class: "row top" }, h("div", { class: "grow field" }, h("span", {}, "Where to search"), wherePicker(X, { box: true, onchange: saveSearch }), h("div", { class: "hint" }, "Leave blank for anywhere in the US and EU. A minus leaves a place out: ", h("code", {}, "Chicago, Rome, -Boston"), ".")),
+      h("div", { class: "grow field" }, h("span", {}, "Keywords"), q, h("label", { class: "chk", style: "margin-top:8px" }, rem, " Include remote roles"))),
+    h("div", { class: "field" }, h("span", {}, "Kind of work"), trackChips, h("div", { class: "hint" }, "Pick as many as you like. The web searches (LinkedIn, Indeed) run once for each kind of work you pick" + (X.tracks.length ? " (" + X.tracks.length + " now)" : " (none picked: three general searches)") + ". The other sources are read in full and scored.")),
+    h("div", { class: "scanbox", id: "scanbox" }),
+    h("div", { class: "hint" }, "These settings are saved as you change them. The automatic weekly search uses exactly what is shown here (all four boards on). Any refresh you run yourself restarts the week."));
+  /* ---- Active Jobs ---- */
+  const modeSet = () => new Set((P.modes || "").split(",").filter(Boolean));
+  const modeChips = h("div", { class: "pick" }, MODES.map(([v, t]) => h("button", { "aria-pressed": String(modeSet().has(v)), onclick: () => { const m = modeSet(); if (m.has(v)) m.delete(v); else m.add(v); P.modes = (m.size ? [...m] : MODES.map((x) => x[0])).join(","); renderSearch(); runSearch(); } }, t)));
+  const jobsCard = h("div", { class: "card filters" },
+    h("div", { class: "row top" }, h("div", { class: "grow field" }, h("span", {}, "Location"), wherePicker(P, { box: false, onchange: () => { renderSearch(); runSearch(); } }), h("div", { class: "hint" }, "Click once to show only that place, twice to hide it. Nothing picked shows everywhere. A role you can do remotely also shows when Remote is on.")),
+      h("div", { class: "field" }, h("span", {}, "Work type"), modeChips)),
+    h("div", { class: "row" }, h("div", { class: "field" }, h("span", {}, "Employer type"), seg(SRCS, "src")),
+      field("Minimum fit", select([["-99", "Any"], ["3", "3+"], ["5", "5+"], ["7", "7+"], ["9", "9+"]], P.min, { onchange: (e) => { P.min = e.target.value; runSearch(); } })),
+      h("div", { class: "field" }, h("span", {}, "Duplicates"), h("label", { class: "chk" }, h("input", { type: "checkbox", checked: P.dedupe !== "0", onchange: (e) => { P.dedupe = e.target.checked ? "1" : "0"; runSearch(); } }), " Fold same employer and title into one"), h("div", { class: "hint", id: "duphint" }, ""))));
+  el.append(h("div", { class: "section-head" }, h("h2", {}, "Active Jobs and Search"), h("button", { class: "btn sm", onclick: () => manualModal() }, "Add a job by hand")),
+    collapse("search", "Search", searchSub(), searchCard),
+    collapse("jobs", "Active Jobs", h("span", { class: "muted small", id: "jobscount" }, S.search.data ? plural(S.search.data.total, "listing") : ""), jobsCard, h("div", { id: "resbox", role: "listbox", "aria-label": "Active jobs" })));
+  paintScanBox(S.today ? S.today.scanner.scan : { running: false });
+  if (S.search.data) paintResults();
 }
 let dT; function debounced() { clearTimeout(dT); dT = setTimeout(() => runSearch(), 280); }
 function qs() { const P = S.search.p, o = Object.assign({}, P, { limit: S.search.limit, offset: 0 }); return Object.entries(o).filter(([, v]) => v !== "" && v !== undefined).map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"); }
 async function runSearch(keep) {
   const box = $("#resbox"); if (!box) return;
-  if (!keep) S.search.limit = 25;
+  if (!keep) S.search.limit = 50;
   try { S.search.data = await api("/api/jobs?" + qs()); } catch (e) { return fail(e); }
   if (!keep) S.search.sel = 0; S.search.sel = Math.min(S.search.sel, Math.max(0, S.search.data.jobs.length - 1));
   paintResults();
@@ -418,28 +540,46 @@ function pollBlurbs() {
     } catch (e) { clearInterval(blurbT); S.search.writing = false; }
   }, 2500);
 }
+const COLS = [["fit", "Fit"], ["title", "Job"], ["employer", "Employer"], ["loc", "Location"], ["mode", "Work type"], ["type", "Source"], ["added", "Added"]];
+function setSort(k) {
+  const P = S.search.p;
+  if (P.sort === k) P.dir = P.dir === "desc" ? "asc" : "desc"; else { P.sort = k; P.dir = k === "fit" || k === "added" ? "desc" : "asc"; }
+  runSearch();
+}
 function paintResults() {
-  const box = clear($("#resbox")), D = S.search.data; if (!D) return;
+  const box = clear($("#resbox")), D = S.search.data, P = S.search.p; if (!D) return;
+  const jc = $("#jobscount"); if (jc) jc.textContent = plural(D.total, "listing");
+  const dh = $("#duphint"); if (dh) dh.textContent = D.dupes_hidden ? D.dupes_hidden + " duplicate" + (D.dupes_hidden === 1 ? "" : "s") + " folded into the listings above" : "";
   const sc = S.today ? S.today.scanner : { jobs: 0 };
   const bs = D.by_source || {}, GN = { jobboard: "job boards", local: "local employers", large: "large employers", small: "small employers" }, mix = Object.entries(bs).filter(([, n]) => n).map(([k, n]) => n + " from " + GN[k]).join(", ");
-  box.append(h("div", { class: "section-head", style: "margin:16px 0 4px" }, h("span", { class: "muted" }, D.total === 0 ? "No listings match" : (D.in_city !== null && D.in_city !== undefined && D.where && D.where.include.length ? D.in_city.toLocaleString() + " in " + D.where.include.join(", ") + ", " + (D.total - D.in_city).toLocaleString() + " remote or nearby" : plural(D.total, "listing") + " match") + (mix ? " (" + mix + ")" : "") + (sc.jobs ? ", out of " + sc.jobs.toLocaleString() + " saved" : "")), h("span", { class: "muted small" }, "Keys: ↑ ↓ move, Enter read, Q add to plan, X pass, O open original")),
+  box.append(h("div", { class: "section-head", style: "margin:16px 0 4px" }, h("span", { class: "muted" }, D.total === 0 ? "No listings match" : plural(D.total, "listing") + " match" + (mix ? " (" + mix + ")" : "") + (sc.jobs ? ", out of " + sc.jobs.toLocaleString() + " saved" : "")), h("span", { class: "muted small" }, "Click a heading to sort, again to reverse. Keys: ↑ ↓ move, Enter read, Q add to plan, X pass, O open original")),
     h("div", { class: "wherenote muted small" }, whereText(D.where) + (S.search.writing ? " · writing short summaries…" : "")));
-  if (!D.jobs.length) { box.append(h("div", { class: "empty" }, h("strong", {}, "Nothing here yet"), "Widen the place, lower the minimum fit, or press Refresh search to pull current openings.")); return; }
-  const list = h("div", { class: "results" });
+  if (!D.jobs.length) { box.append(h("div", { class: "empty" }, h("strong", {}, "Nothing here yet"), "Widen the location, switch on more work types, lower the minimum fit, or open Search above and press Refresh search.")); return; }
+  const head = h("tr", {}, COLS.map(([k, t]) => {
+    const on = P.sort === k, arrow = on ? (P.dir === "desc" ? "▼" : "▲") : "↕";
+    return h("th", { scope: "col", class: "c-" + k + (on ? " on" : ""), "aria-sort": on ? (P.dir === "desc" ? "descending" : "ascending") : "none" },
+      h("button", { type: "button", title: "Sort by " + t.toLowerCase() + (on ? " (click to reverse)" : ""), onclick: () => setSort(k) }, t, h("span", { class: "arr", "aria-hidden": "true" }, arrow)));
+  }), h("th", { scope: "col", class: "c-acts" }, h("span", { class: "sr" }, "Actions")));
+  const body = h("tbody", {});
   D.jobs.forEach((v, i) => {
     const st = v.mark && v.mark.state, isNew = v.first_seen === todayIso();
-    list.append(h("div", { class: "res", role: "option", "aria-selected": String(i === S.search.sel), "data-i": i, onclick: () => { S.search.sel = i; paintResults(); showJob(v.id); } },
-      h("div", { class: "fitbox" }, h("b", { class: "num" }, String(v.score)), "fit"),
-      h("div", {}, h("div", { class: "t" }, v.title, isNew ? h("span", { class: "newtag" }, "new today") : null), h("div", { class: "s" }, jobLine(v) + (isIso(v.posted) ? " · posted " + niceDate(v.posted) : "")),
+    body.append(h("tr", { class: "jrow", role: "option", "aria-selected": String(i === S.search.sel), "data-i": i, onclick: () => { S.search.sel = i; paintResults(); showJob(v.id); } },
+      h("td", { class: "c-fit" }, h("b", { class: "num" }, String(v.score)), h("span", { class: "fw" }, fitWord(v.score))),
+      h("td", { class: "c-title" }, h("div", { class: "t" }, v.title, isNew ? h("span", { class: "newtag" }, "new today") : null, v.dupes ? h("span", { class: "newtag", title: (v.dupe_locs || []).join("; ") || "Same title at the same place on another board" }, "+" + v.dupes + " more" + ((v.dupe_locs || []).length ? " places" : "")) : null),
         v.blurb ? h("div", { class: "blurb" }, v.blurb.text) : null,
-        h("div", { style: "margin-top:6px" }, jobChips(v, 3), v.via && v.via !== "board" ? h("span", { class: "chip via g-" + v.group }, (GROUP_LABEL[v.group] || "Found") + ": " + v.source_name) : null)),
-      h("div", { class: "acts", onclick: (e) => e.stopPropagation() },
-        st === "saved" || st === "snoozed" ? h("span", { class: "chip open" }, "In plan") : st === "later" ? h("span", { class: "chip" }, "Saved for later") : st === "declined" ? h("span", { class: "chip rej" }, "Passed") : st === "applied" ? h("span", { class: "chip open" }, "Applied") : [h("button", { class: "btn sm primary", onclick: () => queueJob(v.id) }, "Add to plan"), h("button", { class: "btn sm ghost", onclick: () => passJob(v.id) }, "Pass")],
+        h("div", { style: "margin-top:4px" }, jobChips(v, 2))),
+      h("td", {}, v.employer || ""),
+      h("td", { class: "c-loc" }, v.loc || ""),
+      h("td", {}, v.mode_label || ""),
+      h("td", {}, h("span", { class: "chip via g-" + v.group }, ({ jobboard: "Job board", local: "Local", large: "Large", small: "Small" })[v.group] || "By hand"), v.source_name && v.group !== "large" ? h("div", { class: "muted small", style: "margin-top:3px;max-width:110px" }, v.source_name) : null),
+      h("td", { class: "c-added" }, isIso(v.first_seen) ? niceDate(v.first_seen) : "", isIso(v.posted) ? h("div", { class: "muted small" }, "posted " + niceDate(v.posted)) : null),
+      h("td", { class: "c-acts", onclick: (e) => e.stopPropagation() },
+        st === "saved" || st === "snoozed" ? h("span", { class: "chip open" }, "In plan") : st === "later" ? h("span", { class: "chip" }, "Saved for later") : st === "declined" ? h("span", { class: "chip rej" }, "Passed") : st === "applied" ? h("span", { class: "chip open" }, "Applied") : [h("button", { class: "btn sm primary", onclick: () => queueJob(v.id) }, "Add to plan"), h("button", { class: "btn sm ghost", onclick: () => declineModal(v) }, "Pass")],
         origLink(v, "btn sm ghost"))));
   });
-  box.append(list);
-  if (D.total > D.jobs.length) box.append(h("div", { style: "margin-top:12px" }, h("button", { class: "btn", onclick: () => { S.search.limit += 25; runSearch(true); } }, "Show 25 more (" + (D.total - D.jobs.length) + " left)")));
-  const sel = list.querySelector('[aria-selected="true"]'); if (sel && document.activeElement === box) sel.scrollIntoView({ block: "nearest" });
+  box.append(h("div", { class: "tablewrap" }, h("table", { class: "jobtable", "aria-label": "Active jobs" }, h("thead", {}, head), body)));
+  if (D.total > D.jobs.length) box.append(h("div", { style: "margin-top:12px" }, h("button", { class: "btn", onclick: () => { S.search.limit += 50; runSearch(true); } }, "Show 50 more (" + (D.total - D.jobs.length) + " left)")));
+  const sel = body.querySelector('[aria-selected="true"]'); if (sel && document.activeElement === box) sel.scrollIntoView({ block: "nearest" });
 }
 function searchKeys(e) {
   const D = S.search.data; if (!D || !D.jobs.length || e.target.closest("input,select,textarea")) return;
@@ -448,35 +588,28 @@ function searchKeys(e) {
   else if (k === "arrowup" || k === "k") { S.search.sel = Math.max(0, S.search.sel - 1); paintResults(); e.preventDefault(); }
   else if (k === "enter") showJob(v.id);
   else if (k === "q") queueJob(v.id);
-  else if (k === "x") passJob(v.id);
+  else if (k === "x") declineModal(v);
   else if (k === "o" && v.url) window.open(v.url, "_blank", "noopener");
 }
-const LAYERS = [["boards", "Job boards", "jobboard"], ["local", "Local employers", "local"], ["large", "Large employers", "large"], ["small", "Small employers", "small"]];
 function paintScanBox(sc) {
   const box = $("#scanbox"); if (!box) return; clear(box);
-  const info = S.today ? S.today.scanner : { boards: 0, last_run: "" };
+  const info = S.today ? S.today.scanner : { last_run: "" };
   if (sc.running) { box.append(h("div", { style: "flex:1;min-width:220px" }, h("div", {}, h("strong", {}, sc.phase || "Working…")), h("div", { class: "muted small" }, "This can take a few minutes. You can keep using the page."), h("div", { class: "meter", style: "margin-top:8px" }, h("i"))));
   } else {
     box.append(h("div", { style: "display:grid;gap:8px;flex:1;min-width:260px" },
-      h("div", { class: "chips" }, h("button", { class: "btn primary", onclick: startScan }, "Refresh search"),
-        h("div", { class: "pick layerpick", role: "group", "aria-label": "Sections to search" }, LAYERS.map(([k, t, g]) => h("button", { class: "lp", "aria-pressed": String(S.search.layers[k]), onclick: () => { S.search.layers[k] = !S.search.layers[k]; paintScanBox(sc); } }, t)))),
-      h("div", { class: "layerinfo" },
-        h("div", { class: "lhead" }, "Refresh search looks at the sections switched on above, for the places in ", h("b", {}, "Where"), "."),
-        h("div", {}, h("b", {}, "Job boards"), ": LinkedIn and Indeed (via " + (info.web_engine || "DuckDuckGo") + " web search) and " + ((info.counts || {}).board || 0) + " other board pages."),
-        h("div", {}, h("b", {}, "Local employers"), ": " + ((info.counts || {}).local || 0) + " local sites, only for the places in Where."),
-        h("div", {}, h("b", {}, "Large employers"), ": " + (info.boards || 0) + " job boards and " + ((info.counts || {}).large || 0) + " career pages, narrowed to those places."),
-        h("div", {}, h("b", {}, "Small employers"), ": " + ((info.counts || {}).small || 0) + " pages. ", h("b", {}, "Off by default"), ": they run on their own once a week" + (info.small_auto === false ? " (automatic check is off)" : "") + ". Last run " + (info.small_last ? niceDate(info.small_last) : "never") + ". Switch it on to run them now."),
-        h("div", { class: "muted" }, "Last refresh: ", h("b", {}, info.last_run ? niceDate(info.last_run) : "never"), ". Every page the search reaches is marked ", h("b", {}, "Checked today"), " in Employers and Resources.")),
+      h("div", { class: "chips", style: "align-items:center" }, h("button", { class: "btn primary", onclick: startScan }, "Refresh search"),
+        h("span", { class: "muted small" }, "Last refresh: ", h("b", {}, info.last_run ? niceDate(info.last_run) : "never"), ". Every page the search reaches is marked ", h("b", {}, "Checked today"), " in Employers and Resources.")),
       sc.error ? h("span", { class: "chip warn" }, "Last refresh failed: " + sc.error) : null,
       sc.message && sc.finished ? h("div", { class: "muted small" }, sc.message.split("\n").map((l) => h("div", {}, l))) : null,
       h("details", { class: "localsites", ontoggle: (e) => { if (e.target.open) loadSources(); } }, h("summary", {}, "Local sites searched for these places"), h("div", { id: "srcbody" }))));
   }
+  const sub = $("#searchsub"); if (sub) { const n = searchSub(); if (n) sub.replaceWith(n); }
 }
 async function loadSources() {
   const body = $("#srcbody"); if (!body) return; clear(body).append(h("div", { class: "muted small" }, "Loading…"));
-  const P = S.search.p;
+  const P = S.search.s;
   try {
-    const d = await api("/api/sources?q=" + encodeURIComponent(P.q) + "&city=" + encodeURIComponent(P.city) + "&track=" + encodeURIComponent(P.track));
+    const d = await api("/api/sources?q=" + encodeURIComponent(P.q) + "&city=" + encodeURIComponent(P.city) + "&track=" + encodeURIComponent((P.tracks || []).join(",")));
     clear(body);
     const rows = d.local.map((s) => h("li", {}, h("a", { href: s.url, target: "_blank", rel: "noopener noreferrer" }, s.name), h("span", { class: "muted small" }, " · " + s.city + " · " + (s.at ? (s.found ? s.found + " found " : "none found, ") + (s.note || "") + " (" + niceDate(s.at) + ")" : "not checked yet"))));
     body.append(h("p", { class: "small", style: "margin:6px 0" }, d.google_link ? ["Also try the same search on ", h("a", { href: d.google_link, target: "_blank", rel: "noopener noreferrer" }, "Google Jobs ↗"), "."] : ""),
@@ -485,8 +618,8 @@ async function loadSources() {
   } catch (e) { clear(body).append(h("div", { class: "muted small" }, e.message)); }
 }
 async function startScan() {
-  const P = S.search.p;
-  try { const r = await api("/api/scan", "POST", { city: P.city, remote: P.remote !== "exclude", layers: S.search.layers, q: P.q, track: P.track }); if (!r.ok) return toast(r.error, true); } catch (e) { return fail(e); }
+  const P = S.search.s;
+  try { const r = await api("/api/scan", "POST", { city: P.city, remote: P.remote !== false, layers: P.layers, q: P.q, tracks: P.tracks }); if (!r.ok) return toast(r.error, true); } catch (e) { return fail(e); }
   pollScan();
 }
 function pollScan() {
@@ -514,17 +647,17 @@ async function quitHub() {
   try { await api("/api/quit", "POST", {}); } catch (e) { /* the server closes the connection */ }
   document.body.replaceChildren(h("main", { style: "padding:48px;max-width:520px;margin:auto" }, h("h1", {}, "Daily Hub has stopped"), h("p", {}, "Your data is saved. Open the desktop shortcut to start it again, then close this tab.")));
 }
-const TABS = ["today", "search", "records", "goals", "networking", "resources", "process", "errors"];
+const TABS = ["today", "search", "records", "goals", "networking", "resources", "process", "errors", "reading"];
 function go(tab) { location.hash = tab; }
 async function show(tab) {
   if (!TABS.includes(tab)) tab = "today"; S.tab = tab;
   document.querySelectorAll(".view").forEach((v) => (v.hidden = v.id !== "v-" + tab));
   document.querySelectorAll("#nav button").forEach((b) => { if (b.dataset.tab === tab) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current"); });
   document.body.dataset.tab = tab;
-  document.title = { today: "Today", search: "Active Jobs and Search", records: "Records", goals: "Goals and Next Steps", networking: "Networking", resources: "Employers and Resources", process: "How it works", errors: "Error log" }[tab] + " · Daily Hub";
+  document.title = { today: "Today", search: "Active Jobs and Search", records: "Records", goals: "Goals and Next Steps", networking: "Networking", resources: "Employers and Resources", process: "How it works", errors: "Error log", reading: "Morning reading" }[tab] + " · Daily Hub";
   window.scrollTo(0, 0);
-  if (tab === "today") await loadToday().catch(fail);
-  if (tab === "search") { renderSearch(); runSearch(); }
+  if (tab === "today" || tab === "reading") await loadToday().catch(fail);
+  if (tab === "search") { if (!S.today) await loadToday().catch(fail); renderSearch(); runSearch(); }
   if (tab === "records") renderRecords();
   if (tab === "goals") await renderGoals();
   if (tab === "networking") renderNetworking();

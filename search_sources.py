@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Search layers for the Daily Hub (standard library only).
 
-  * Where: parse "New York, London, -Remote" into include / exclude terms, and
+  * Where: parse "Chicago, Rome, -Boston, -Remote" into include / exclude terms, and
     default to "anywhere in the US and EU" when nothing is included.
   * Web layer: a general web search (Google Programmable Search if a key is set,
     otherwise DuckDuckGo's HTML results) turned into job rows.
@@ -9,7 +9,7 @@
   * Blurbs: a 1-2 sentence "what you would do, at what kind of organization" summary
     (Claude API if a key is set, otherwise a plain-text extract).
 """
-import base64, hashlib, html as htmllib, json, os, re, urllib.error, urllib.parse, urllib.request
+import time, base64, hashlib, html as htmllib, json, os, re, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
@@ -17,11 +17,47 @@ UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, 
       "Accept-Language": "en-US,en;q=0.9"}
 
 
-def http_get(url, timeout=20, data=None, headers=None):
-    """Returns (status, final_url, text, error). status 0 means the request never got an answer."""
+BROWSER_HDR = {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9",
+               "Upgrade-Insecure-Requests": "1", "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "none", "Sec-Fetch-User": "?1"}
+
+
+def curl_get(url, timeout=20, data=None, headers=None):
+    """Same request through the computer's own curl (its TLS handshake differs from Python's, and some sites only block Python).
+    Returns (status, final_url, text, error) like http_get; status 0 when curl is missing or fails."""
+    import shutil, subprocess
+    exe = shutil.which("curl")
+    if not exe:
+        return 0, url, "", "curl not installed"
     h = dict(UA)
+    h.update(BROWSER_HDR)
     h.update(headers or {})
+    cmd = [exe, "-sL", "--compressed", "--max-time", str(timeout), "-o", "-", "-w", "\n__HTTP__%{http_code}__%{url_effective}"]
+    for k, v in h.items():
+        cmd += ["-H", f"{k}: {v}"]
+    if data is not None:
+        cmd += ["--data-binary", "@-"]
+    cmd.append(url)
+    try:
+        r = subprocess.run(cmd, input=data, capture_output=True, timeout=timeout + 5)
+    except Exception as e:
+        return 0, url, "", f"curl {type(e).__name__}"
+    out = r.stdout.decode("utf-8", "replace")
+    m = re.search(r"\n__HTTP__(\d+)__(.*)$", out, re.S)
+    if not m:
+        return 0, url, "", f"curl failed ({r.returncode})"
+    st = int(m.group(1))
+    return st, m.group(2).strip() or url, out[:m.start()], "" if st == 200 else f"HTTP {st}"
+
+
+def http_get(url, timeout=20, data=None, headers=None):
+    """Returns (status, final_url, text, error). status 0 means the request never got an answer. A refusal that looks like
+    bot protection (403, 429, a 202 robot check) is tried once more through curl when the computer has it."""
+    h = dict(UA)
+    h.update(BROWSER_HDR)
+    h.update(headers or {})
+    no_curl = bool(h.pop("X-No-Curl", ""))
     req = urllib.request.Request(url, data=data, headers=h)
+    res = None
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             raw = r.read(3_000_000)
@@ -30,11 +66,16 @@ def http_get(url, timeout=20, data=None, headers=None):
                 text = raw.decode(m.group(1) if m else "utf-8", "replace")
             except LookupError:
                 text = raw.decode("utf-8", "replace")
-            return r.status, r.geturl(), text, ""
+            res = (r.status, r.geturl(), text, "")
     except urllib.error.HTTPError as e:
-        return e.code, url, "", f"HTTP {e.code}"
+        res = (e.code, url, "", f"HTTP {e.code}")
     except Exception as e:  # network down, DNS, timeout, TLS
         return 0, url, "", f"{type(e).__name__}: {e}"
+    if res[0] in (202, 403, 429, 503) and not no_curl:
+        c = curl_get(url, timeout, data, headers)
+        if c[0] == 200 and c[2]:
+            return c
+    return res
 
 
 # ------------------------------------------------------------------ regions
@@ -292,6 +333,406 @@ def anchor_jobs(html_text, base_url, cap=80):
     return out
 
 
+# ------------------------------------------------------------------ site-specific readers (Dec 2, 2026)
+# A Resource with "fetch": "<name>" is read by the matching function below instead of by page-guessing.
+# Optional Resource fields: "queries": [..] (what to search for), "countries": [..] (jobleads/jobsinnetwork).
+DEFAULT_QUERIES = ["AI strategy", "AI governance", "responsible AI", "AI policy", "technology strategy consultant"]
+COUNTRY_NAMES = {
+    "AT": "Austria", "BE": "Belgium", "BG": "Bulgaria", "HR": "Croatia", "CY": "Cyprus", "CZ": "Czechia", "DK": "Denmark", "EE": "Estonia",
+    "FI": "Finland", "FR": "France", "DE": "Germany", "GR": "Greece", "HU": "Hungary", "IE": "Ireland", "IT": "Italy", "LV": "Latvia",
+    "LT": "Lithuania", "LU": "Luxembourg", "MT": "Malta", "NL": "Netherlands", "PL": "Poland", "PT": "Portugal", "RO": "Romania",
+    "SK": "Slovakia", "SI": "Slovenia", "ES": "Spain", "SE": "Sweden", "NO": "Norway", "IS": "Iceland", "LI": "Liechtenstein", "CH": "Switzerland",
+    "US": "United States", "GB": "United Kingdom", "UK": "United Kingdom", "MX": "Mexico", "CA": "Canada",
+}
+
+
+def _queries(src):
+    q = src.get("queries")
+    return [str(x) for x in q if str(x).strip()] if isinstance(q, list) and q else list(DEFAULT_QUERIES)
+
+
+def _url_params(url):
+    return urllib.parse.parse_qs(urllib.parse.urlparse(url or "").query, keep_blank_values=True)
+
+
+def _http_json(url, data=None, headers=None, timeout=30):
+    body = json.dumps(data).encode() if data is not None else None
+    h = {"Accept": "application/json"}
+    if body is not None:
+        h["Content-Type"] = "application/json"
+    h.update(headers or {})
+    st, _f, text, err = http_get(url, timeout=timeout, data=body, headers=h)
+    if st != 200:
+        return None, err or f"HTTP {st}"
+    try:
+        return json.loads(text), ""
+    except Exception:
+        return None, "answer was not JSON"
+
+
+def _dedupe(rows):
+    seen, out = set(), []
+    for r in rows:
+        if r["id"] in seen:
+            continue
+        seen.add(r["id"])
+        out.append(r)
+    return out
+
+
+def _eures_lang_check(jid):
+    """Fetch one EURES posting's own language requirements. Returns (verdict, note): verdict is 'ok' (English only, or other languages only as nice-to-have),
+    'drop' (a language other than English is required, or asked at B2 or above), or 'unknown' (could not load; kept)."""
+    d, err = _http_json(f"https://europa.eu/eures/api/jv-searchengine/public/jv/id/{jid}?lang=en", timeout=20)
+    if not d:
+        return "unknown", ""
+    prof = next(iter((d.get("jvProfiles") or {}).values()), {}) or {}
+    langs = prof.get("positionLanguages") or []
+    text = " " + re.sub(r"\s+", " ", strip_tags(prof.get("description") or "")[:1500]).lower() + " "
+    foreign = sum(text.count(w) for w in (" het ", " een ", " voor ", " jij ", " und ", " der ", " die ", " wir ", " les ", " des ", " nous ", " vous ", " pour ", " el ", " los ", " para ", " che ", " per "))
+    english = sum(text.count(w) for w in (" the ", " and ", " you ", " with ", " your ", " will ", " our "))
+    if foreign >= 6 and foreign > 2 * english:
+        return "drop", "posting is written in another language"
+    if not langs:
+        return "ok", ""
+    other_req, other_soft = [], []
+    for l in langs:
+        code = str(l.get("languageCode") or "").lower()
+        if code == "en":
+            continue
+        req, des = str(l.get("requiredSkillLevel") or "").upper(), str(l.get("desiredSkillLevel") or "").upper()
+        if req:
+            other_req.append(f"{code.upper()} {req}")
+        elif des[:1] in ("B", "C") and des[1:] in ("2", "1") and des != "B1":
+            other_req.append(f"{code.upper()} {des} (asked)")
+        elif des:
+            other_soft.append(f"{code.upper()} {des}")
+    if other_req:
+        return "drop", ", ".join(other_req)
+    return "ok", ("nice to have: " + ", ".join(other_soft)) if other_soft else ""
+
+
+def read_eures(src, mk):
+    """EURES (EU job mobility portal) public search API. The Resource URL's own filters are used: keywordsEverywhere, experience, requiredLanguages,
+    positionScheduleCodes (e.g. fulltime). Postings that themselves require a language other than English are dropped (checked on each posting's own record)."""
+    qs = _url_params(src.get("url"))
+    base = (qs.get("keywordsEverywhere") or [""])[0].strip()
+    queries = ([base] if base else []) + [q for q in _queries(src) if q.lower() != base.lower()]
+    exp = [x for x in ((qs.get("experience") or [""])[0].split(",")) if x] or ["none_required", "up_to_1_year", "between_1_and_2_years", "between_2_and_5_years"]
+    sched = [x.strip() for x in ((qs.get("positionScheduleCodes") or [""])[0].split(",")) if x.strip()]
+    langs = []
+    for x in ((qs.get("requiredLanguages") or [""])[0].split(",")):
+        m = re.match(r"([a-z]{2,3})\(([A-C][12])\)", x.strip(), re.I)
+        if m:
+            langs.append({"isoCode": m.group(1).lower(), "level": m.group(2).upper()})
+    english_only = bool(src.get("english_only")) or bool(langs and all(l["isoCode"] == "en" for l in langs))
+    rows, errs, ids = [], [], {}
+    for q in queries[:8]:
+        body = {"resultsPerPage": 50, "page": 1, "sortSearch": "BEST_MATCH", "keywords": [{"keyword": q, "specificSearchCode": "EVERYWHERE"}], "publicationPeriod": None,
+                "occupationUris": [], "skillUris": [], "requiredExperienceCodes": exp, "positionScheduleCodes": sched, "sectorCodes": [], "educationAndQualificationLevelCodes": [],
+                "positionOfferingCodes": [], "locationCodes": [], "euresFlagCodes": [], "otherBenefitsCodes": [], "requiredLanguages": langs, "minNumberPost": None, "sessionId": "dailyhub"}
+        d, err = _http_json("https://europa.eu/eures/api/jv-searchengine/public/jv-search/search", body)
+        if d is None:
+            errs.append(err)
+            continue
+        for x in d.get("jvs", []):
+            emp = x.get("employer") or {}
+            codes = list((x.get("locationMap") or {}).keys())
+            loc = ", ".join(COUNTRY_NAMES.get(c.upper(), c) for c in codes)
+            posted = ""
+            try:
+                posted = datetime.utcfromtimestamp(int(x.get("creationDate")) / 1000).strftime("%Y-%m-%d")
+            except Exception:
+                pass
+            link = f"https://europa.eu/eures/portal/jv-se/jv-details/{x.get('id')}?lang=en"
+            j = mk(str(x.get("title") or "").strip(), link, loc, posted, str(emp.get("name") or "").strip())
+            j["snippet"] = strip_tags(x.get("description") or "")[:400]
+            if j["title"]:
+                ids[j["id"]] = x.get("id")
+                rows.append(j)
+    rows = _dedupe(rows)
+    dropped = 0
+    if english_only and rows:
+        todo = [(r["id"], ids.get(r["id"])) for r in rows][:150]
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            res = dict(zip([t[0] for t in todo], ex.map(lambda t: _eures_lang_check(t[1]) if t[1] else ("unknown", ""), todo)))
+        keep = []
+        for r in rows:
+            v, note = res.get(r["id"], ("unknown", ""))
+            if v == "drop":
+                dropped += 1
+                continue
+            if note:
+                r["snippet"] = (note + ". " + r.get("snippet", "")).strip()
+            keep.append(r)
+        rows = keep
+    msg = f"{len(rows)} from the EURES search" + (f" ({dropped} dropped for needing another language)" if dropped else "")
+    if errs:
+        msg += f" ({len(errs)} searches failed: {errs[0]})"
+    return rows, (msg if rows or not errs else f"could not load ({errs[0]})")
+
+
+def read_jobsinnetwork(src, mk):
+    """JobsinNetwork (and its city boards, e.g. jobinrome.com): the site's own search API, with the Resource URL's country filter."""
+    qs = _url_params(src.get("url"))
+    host = urllib.parse.urlparse(src.get("url") or "").netloc or "jobsinnetwork.com"
+    countries = qs.get("locations.countryCode[]") or qs.get("location.countries[]") or src.get("countries") or []
+    queries = ([qs["query"][0]] if qs.get("query") and qs["query"][0].strip() else []) + _queries(src)
+    rows, errs = [], []
+    for q in dict.fromkeys(queries).keys():
+        params = [("page", "1"), ("limit", "25"), ("language[]", "en"), ("q", q), ("cache", "true"), ("published", "true")] + [("locations.countryCode[]", c) for c in countries]
+        d, err = _http_json("https://search-api.jobsinnetwork.services/api/jobs.jsonld?" + urllib.parse.urlencode(params, safe="[]"), headers={"Accept": "application/ld+json"})
+        if d is None:
+            errs.append(err)
+            continue
+        for x in d.get("hydra:member", []):
+            locs = x.get("locations") or []
+            l0 = locs[0] if locs else {}
+            loc = ", ".join(str(v).title() if k == "city" else str(v) for k, v in (("city", l0.get("city")), ("country", COUNTRY_NAMES.get(str(l0.get("country_code") or "").upper()) or l0.get("country"))) if v)
+            link = x.get("view_url") or x.get("url") or ""
+            j = mk(str(x.get("title") or "").strip(), link, loc, str(x.get("published_at") or ""), str((x.get("company") or {}).get("name") or "").strip())
+            j["snippet"] = strip_tags(x.get("summary") or x.get("description") or "")[:400]
+            if str(x.get("remote_type") or "").lower() not in ("", "no", "none"):
+                j["remote"] = "remote" if "remote" in str(x.get("remote_type")).lower() else str(x.get("remote_type"))
+            rows.append(j)
+    rows = _dedupe([r for r in rows if r["title"] and r["url"].startswith("http")])
+    return rows, (f"{len(rows)} from the site's search" + (f" ({len(errs)} searches failed: {errs[0]})" if errs else "")) if rows or not errs else f"could not load ({errs[0]})"
+
+
+def read_capgemini(src, mk):
+    """Capgemini careers: public job index behind the search page (the page's own 'search' parameter)."""
+    rows, errs = [], []
+    for q in _queries(src):
+        d, err = _http_json("https://www.capgemini.com/wp-json/macs/v1/jobs?" + urllib.parse.urlencode({"size": 100, "page": 1, "search": q}))
+        if d is None:
+            errs.append(err)
+            continue
+        for x in d.get("data", []):
+            cc = (x.get("country_code") or "").split("-")[-1].upper()
+            loc = ", ".join(p for p in (str(x.get("location") or "").strip(), COUNTRY_NAMES.get(cc, cc)) if p)
+            j = mk(str(x.get("title") or "").strip(), x.get("apply_job_url") or "", loc, str(x.get("updated_at") or ""), "Capgemini")
+            j["snippet"] = (x.get("description_stripped") or "")[:400]
+            j["dept"] = str(x.get("professional_communities") or "")
+            rows.append(j)
+    rows = _dedupe([r for r in rows if r["title"] and r["url"].startswith("http")])
+    return rows, (f"{len(rows)} from the Capgemini job index" + (f" ({len(errs)} searches failed: {errs[0]})" if errs else "")) if rows or not errs else f"could not load ({errs[0]})"
+
+
+def read_builtin(src, mk):
+    """Built In (builtin.com national, builtinchicago.org and other city sites): job cards are in the page, searched with ?search=."""
+    origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlparse(src.get("url") or "https://www.builtinchicago.org"))
+    rows, errs = [], []
+    for q in _queries(src)[:4]:
+        st, _f, body, err = http_get(f"{origin}/jobs?" + urllib.parse.urlencode({"search": q}))
+        if st != 200 or not body:
+            errs.append(err or f"HTTP {st}")
+            continue
+        for card in re.split(r'<div id="job-card-', body)[1:]:
+            a = re.search(r'href="(/job/[^"]+)"[^>]*>(.*?)</a>', card, re.S)
+            if not a:
+                continue
+            title = strip_tags(a.group(2))
+            co = re.search(r'href="/company/[^"]+"[^>]*>(.*?)</a>', card, re.S)
+            company = strip_tags(co.group(1)) if co else ""
+            if not company:  # the first text in the card is the company name
+                nodes = [t.strip() for t in re.split(r"<[^>]+>", card) if t.strip()]
+                company = htmllib.unescape(nodes[1]) if len(nodes) > 1 and not nodes[1].isdigit() else ""
+            text = strip_tags(card)
+            loc = ""
+            m = re.search(r"(Remote|Hybrid|In[- ]Office|Onsite)[^A-Za-z]{0,3}([A-Z][A-Za-z .,]+?(?:, [A-Z]{2}|Chicago|Remote))?", text)
+            if m:
+                loc = m.group(0).strip()
+            loc = re.sub(r"[\s\d)(]+$", "", loc)
+            j = mk(title, origin + a.group(1), loc or ("Chicago, IL" if "chicago" in origin else "United States"), "", company)
+            rows.append(j)
+    rows = _dedupe([r for r in rows if r["title"]])
+    return rows, (f"{len(rows)} from the Built In job cards" + (f" ({len(errs)} searches failed: {errs[0]})" if errs else "")) if rows or not errs else f"could not load ({errs[0]})"
+
+
+def read_eucareers(src, mk):
+    """EU Careers job list (eu-careers.europa.eu/jobs_en): 20 per page, read page by page. Institution, closing date, contract, grade, place."""
+    base = "https://eu-careers.europa.eu"
+    rows, errs = [], []
+    for pg in range(0, 10):
+        st, _f, body, err = http_get(f"{base}/jobs_en" + (f"?page={pg}" if pg else ""))
+        if st != 200 or not body:
+            errs.append(err or f"HTTP {st}")
+            break
+        blocks = re.split(r'<div class="eujmp-vacancy-result">', body)[1:]
+        if not blocks:
+            break
+        for b in blocks:
+            a = re.search(r'<a href="(/jobs/[^"]+)"[^>]*eujmp-vacancy-result__title">(.*?)</a>', b, re.S)
+            if not a:
+                continue
+            top = re.search(r'top-meta">(.*?)</ul>', b, re.S)
+            inst = ""
+            closes = ""
+            if top:
+                lis = re.findall(r"<li>(.*?)</li>", top.group(1), re.S)
+                inst = strip_tags(lis[0]) if lis else ""
+                dt = re.search(r'datetime="([\d-]{10})', top.group(1))
+                closes = dt.group(1) if dt else ""
+            bot = re.search(r'bottom-meta">(.*?)</ul>', b, re.S)
+            parts = [strip_tags(x) for x in re.findall(r"<li>(.*?)</li>", bot.group(1), re.S)] if bot else []
+            loc = parts[-1] if parts else ""
+            j = mk(strip_tags(a.group(2)), base + a.group(1), loc, "", inst or "EU institution")
+            j["dept"] = ", ".join(x for x in parts[:-1] if x)
+            if closes:
+                j["snippet"] = f"Closes {closes}."
+            rows.append(j)
+        time.sleep(0.5)
+    rows = _dedupe(rows)
+    return (rows, f"{len(rows)} from the EU Careers job list" + (f" ({errs[0]})" if errs else "")) if rows else (rows, f"could not load ({errs[0] if errs else 'no listings found'})")
+
+
+def read_linkedin(src, mk):
+    """LinkedIn's public (signed-out) job search: the same list the site shows without an account. 10 listings per page.
+    Settings on the Resource: queries, location (text, default United States), days (posting age, default 14), pages (default 2)."""
+    loc = src.get("location") or "United States"
+    days = int(src.get("days") or 14)
+    pages = max(1, min(int(src.get("pages") or 2), 5))
+    rows, errs = [], []
+    for q in _queries(src)[:6]:
+        for pg in range(pages):
+            prm = {"keywords": q, "location": loc, "start": pg * 10, "f_TPR": f"r{days * 86400}", "sortBy": "DD"}
+            for attempt in range(2):  # LinkedIn answers 429 when asked too fast: wait and try once more
+                st, _f, body, err = http_get("https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?" + urllib.parse.urlencode(prm),
+                                             headers={"Accept": "text/html,*/*", "Referer": "https://www.linkedin.com/jobs/search"})
+                if st != 429:
+                    break
+                time.sleep(6)
+            if st != 200 or "base-search-card" not in body:
+                errs.append(err or ("HTTP %s, no job cards (a robot check?)" % st))
+                break
+            n0 = len(rows)
+            for card in re.split(r"<li[ >]", body)[1:]:
+                a = re.search(r'href="(https://[a-z.]*linkedin\.com/jobs/view/[^"?]+)', card)
+                ti = re.search(r'base-search-card__title[^>]*>(.*?)<', card, re.S)
+                if not a or not ti:
+                    continue
+                co = re.search(r'base-search-card__subtitle[^>]*>(.*?)</h4>', card, re.S)
+                lo = re.search(r'job-search-card__location[^>]*>(.*?)<', card, re.S)
+                dt = re.search(r'<time[^>]*datetime="([\d-]+)"', card)
+                j = mk(strip_tags(ti.group(1)), a.group(1), strip_tags(lo.group(1)) if lo else "", "", strip_tags(co.group(1)) if co else "")
+                if dt:
+                    j["posted"] = dt.group(1)
+                rows.append(j)
+            if len(rows) == n0:
+                break
+            time.sleep(1.5)
+    rows = _dedupe(rows)
+    if rows:
+        return rows, f"{len(rows)} from LinkedIn's public search" + (f" ({len(errs)} pages failed: {errs[0]})" if errs else "")
+    return rows, f"could not load ({errs[0] if errs else 'nothing found'})"
+
+
+def read_jobleads(src, mk):
+    """JobLeads: server-rendered search pages (data-testid=search-job-card). May answer 403 to some networks."""
+    u = urllib.parse.urlparse(src.get("url") or "https://www.jobleads.com/us/jobs")
+    m = re.match(r"/([a-z]{2})(?:/|$)", u.path)
+    ccs = list(dict.fromkeys(([m.group(1)] if m else []) + [str(c).lower() for c in (src.get("countries") or [])] or ["us"]))
+    rows, errs = [], []
+    for cc in ccs[:4]:
+        for q in _queries(src)[:3]:
+            st, _f, body, err = http_get(f"https://www.jobleads.com/{cc}/jobs/q/{urllib.parse.quote(q)}")
+            if st != 200 or not body:
+                errs.append(err or f"HTTP {st}")
+                continue
+            for blk in re.split(r'data-testid="search-job-card"', body)[1:]:
+                a = re.search(r'href="(/[a-z]{2}/job/[^"]+)"', blk)
+                if not a:
+                    continue
+                h2 = re.search(r"(?is)<h2[^>]*>(.*?)</h2>", blk)
+                title = strip_tags(h2.group(1)) if h2 else ""
+                if not title:
+                    continue
+                co = re.search(r'(?is)id="[^"]*-company"[^>]*>(.*?)</(?:div|p|span)>', blk)
+                company, place = "", ""
+                if co:
+                    parts = [p.strip() for p in strip_tags(co.group(1)).split("•")]
+                    company, place = parts[0], (parts[1] if len(parts) > 1 else "")
+                if not place:
+                    sl = a.group(1).split("--")
+                    place = sl[-2].replace("-", " ").title() if len(sl) >= 3 else ""
+                rows.append(mk(title, "https://www.jobleads.com" + htmllib.unescape(a.group(1)), ", ".join(p for p in (place, COUNTRY_NAMES.get(cc.upper(), "")) if p), "", company))
+    rows = _dedupe(rows)
+    if not rows and errs:
+        return [], f"could not load ({errs[0]}; the site may block this network, then open it in a browser)"
+    return rows, f"{len(rows)} from JobLeads search pages" + (f" ({len(errs)} pages failed: {errs[0]})" if errs else "")
+
+
+def read_newsletter_ppa(src, mk):
+    """Public Policy America (beehiiv weekly list): the newest issues (src "issues", default 2). Each job is
+    a block: org, place, title, pay, Experience, Focus, Apply link."""
+    url = src.get("url") or "https://www.publicpolicyamerica.com"
+    origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlparse(url))
+    if "/p/" in url:
+        posts = [url]
+    else:
+        st, _f, arch, err = http_get(origin + "/archive")
+        if st != 200:
+            return [], f"could not load ({err or st})"
+        links = [l for l in dict.fromkeys(re.findall(r'href="(/p/[^"#?]+)"', arch)) if not re.search(r"/p/edition-", l)]  # archive lists newest first
+        if not links:
+            return [], "loaded, but no issues found on the archive page"
+        posts = [origin + l for l in links[:max(1, int(src.get("issues") or 2))]]
+    rows, errs = [], []
+    for post in posts:
+        st, _f, body, err = http_get(post)
+        if st != 200 or not body:
+            errs.append(err or f"HTTP {st}")
+            continue
+        for blk in re.split("\U0001F3E2", body)[1:]:
+            blk = blk[:6000]
+            nodes = [htmllib.unescape(t).strip() for t in re.split(r"<[^>]+>", blk) if t.strip()]
+            nodes = [n for n in nodes if n not in (",", "|")]
+            try:
+                org = nodes[0].rstrip(",").strip()
+                i = nodes.index("\U0001F4CD")
+                place, title = nodes[i + 1], nodes[i + 2]
+            except (ValueError, IndexError):
+                continue
+            def after(prefix, span):
+                return next((nodes[k + 1] for k, n in enumerate(nodes[:span]) if n.startswith(prefix) and k + 1 < len(nodes)), "")
+            pay, exp, focus = after("\U0001F4B0", 16), after("Experience", 20), after("Focus", 24)
+            ap = re.search(r'<a[^>]+href="(https?://[^"]+)"[^>]*>\s*Apply Now', blk)
+            link = htmllib.unescape(ap.group(1)) if ap else post
+            if not title or len(title) > 160:
+                continue
+            j = mk(title, link, place, "", org)
+            j["snippet"] = " | ".join(x for x in (pay, f"Experience: {exp}" if exp else "", focus) if x)[:400]
+            rows.append(j)
+    rows = _dedupe(rows)
+    note = f"{len(rows)} jobs in the newest {len(posts)} issue(s)" if rows else "loaded the newsletter, but found no job entries"
+    return rows, note + (f" ({len(errs)} issue(s) failed to load)" if errs else "")
+
+
+def read_rssjobs(src, mk):
+    """A jobs RSS feed that carries <company> and <location> per item (The Impact Job: https://www.theimpactjob.com/rss/jobs)."""
+    st, _f, body, err = http_get(src.get("url") or "", timeout=40)
+    if st != 200 or not body:
+        return [], f"could not load ({err or st})"
+    rows = []
+    for m in re.finditer(r"(?is)<item>(.*?)</item>", body):
+        blk = m.group(1)
+        g = lambda tag: htmllib.unescape(re.sub(r"<!\[CDATA\[|\]\]>", "", (re.search(r"(?is)<%s[^>]*>(.*?)</%s>" % (tag, tag), blk) or [None, ""])[1])).strip()
+        title, company, loc, link = g("title"), g("company"), g("location"), g("link")
+        if company and title.lower().endswith(" at " + company.lower()):
+            title = title[: -len(company) - 4].strip()
+        if not title or not link.startswith("http"):
+            continue
+        j = mk(title, link, loc, g("pubDate"), company)
+        j["snippet"] = strip_tags(g("description"))[:400]
+        rows.append(j)
+    rows = _dedupe(rows)
+    return rows, f"{len(rows)} from the jobs feed" if rows else "feed loaded, but no jobs found in it"
+
+
+ADAPTERS = {"eures": read_eures, "jobsinnetwork": read_jobsinnetwork, "capgemini": read_capgemini, "builtin": read_builtin,
+            "jobleads": read_jobleads, "linkedin": read_linkedin, "eucareers": read_eucareers, "ppa": read_newsletter_ppa, "rssjobs": read_rssjobs}
+
+
 def fetch_local_source(src, today, ats=None):
     """One local site -> (jobs, note). Tries structured data first, then RSS/Atom, then plain job-looking links."""
     name, city, url = src.get("name", ""), src.get("city", ""), src.get("url", "")
@@ -299,6 +740,13 @@ def fetch_local_source(src, today, ats=None):
     mk = lambda title, link, loc="", posted="", org="": dict(
         id=short_id("loc:", link), title=title.strip(), employer=org or name, loc=loc or (city + " (local site)"), url=link, posted=posted[:10],
         dept="", remote="remote" if is_remote_text(loc) else "", via="local", source_name=name, snippet="")
+    if kind in ADAPTERS:
+        try:
+            jobs = ADAPTERS[kind](src, mk)
+        except Exception as e:  # a site changing its format must not stop the rest of the search
+            return [], f"error reading {kind} ({type(e).__name__}: {str(e)[:80]})"
+        rows, note = jobs
+        return rows, note
     if kind == "smartrecruiters" and ats is not None and src.get("slug"):
         rows = ats.f_smartrecruiters(src["slug"])
         jobs = []
@@ -424,13 +872,24 @@ def bing_search(q, n=10):
     return out[:n], ("" if out else "Bing returned nothing that matches the question")
 
 
-def web_search(q, keys, n=10):
-    """Google (if keys are saved), then DuckDuckGo, then Bing. Returns ((results, error), engine used)."""
+def web_search(q, keys, n=10, paid=True):
+    """Brave (key saved, monthly limit not reached), Serper, Google, then DuckDuckGo, then Bing. paid=False keeps the call off the paid services.
+    Returns ((results, error), engine used)."""
+    errs = []
+    if paid and keys.get("brave_key") and keys.get("brave_budget"):
+        res = brave_search(q, keys["brave_key"], keys["brave_budget"], n)
+        if res[0]:
+            return (res[0], ""), "Brave"
+        errs.append(res[1])
+    if paid and keys.get("serper_key"):
+        res = serper_search(q, keys["serper_key"], n)
+        if res[0]:
+            return (res[0], ""), "Google (Serper)"
+        errs.append(res[1])
     if keys.get("google_key") and keys.get("google_cx"):
         res = google_cse(q, keys["google_key"], keys["google_cx"], n)
         if res[0]:
             return res, "Google"
-    errs = []
     for name, fn in (("DuckDuckGo", ddg_search), ("Bing", bing_search)):
         res, err = fn(q, n)
         if res:
@@ -450,6 +909,43 @@ def google_cse(q, key, cx, n=10):
     return [{"title": i.get("title", ""), "url": i.get("link", ""), "snippet": i.get("snippet", "")} for i in items], ""
 
 
+_brave_last = [0.0]
+
+
+def brave_search(q, key, budget, n=10):
+    """Brave Search API. Every request is counted against a monthly limit BEFORE it is sent (budget.reserve), and nothing is sent once the limit is reached."""
+    ok, why = budget.reserve()
+    if not ok:
+        return [], why
+    wait = 1.1 - (time.time() - _brave_last[0])
+    if wait > 0:
+        time.sleep(wait)  # stay under the rate limit
+    _brave_last[0] = time.time()
+    url = "https://api.search.brave.com/res/v1/web/search?" + urllib.parse.urlencode({"q": q[:400], "count": min(n, 20), "country": "us", "search_lang": "en"})
+    st, _, text, err = http_get(url, timeout=20, headers={"X-Subscription-Token": key, "Accept": "application/json", "X-No-Curl": "1"})
+    if st != 200:
+        return [], f"Brave error ({err or st}){' - check the key' if st in (401, 403) else ''}"
+    try:
+        items = (json.loads(text).get("web") or {}).get("results") or []
+    except Exception:
+        return [], "Brave returned something unreadable"
+    return [{"title": strip_tags(i.get("title", "")), "url": i.get("url", ""), "snippet": strip_tags(i.get("description", ""))} for i in items], ""
+
+
+def serper_search(q, key, n=10):
+    """Google's own results through serper.dev (a paid-by-use service with a free starter allowance): POST with the key in a header."""
+    body = json.dumps({"q": q, "num": min(n, 10), "gl": "us", "hl": "en"}).encode()
+    st, _, text, err = http_get("https://google.serper.dev/search", timeout=20, data=body,
+                                headers={"X-API-KEY": key, "Content-Type": "application/json", "Accept": "application/json", "X-No-Curl": "1"})
+    if st != 200:
+        return [], f"Serper error ({err or st}){' - check the key or the free allowance' if st in (401, 403, 429) else ''}"
+    try:
+        items = json.loads(text).get("organic") or []
+    except Exception:
+        return [], "Serper returned something unreadable"
+    return [{"title": i.get("title", ""), "url": i.get("link", ""), "snippet": i.get("snippet", "")} for i in items], ""
+
+
 def google_jobs_link(q):
     return "https://www.google.com/search?" + urllib.parse.urlencode({"q": q, "udm": "8"})
 
@@ -465,7 +961,11 @@ TRACK_QUERY = {
 
 
 def build_queries(W, q, track, max_queries=8):
-    whats = [q.strip()] if (q or "").strip() else [TRACK_QUERY[track]] if track in TRACK_QUERY else list(TRACK_QUERY.values())[:3]
+    """One search per kind of work (track may be one name or a list) and per place. Keywords, when given, are a search of their own."""
+    tracks = [track] if isinstance(track, str) else list(track or [])
+    whats = ([q.strip()] if (q or "").strip() else []) + [TRACK_QUERY[x] for x in tracks if x in TRACK_QUERY]
+    if not whats:
+        whats = list(TRACK_QUERY.values())[:3]
     wheres = [t.text for t in W.inc if t.kind == "text"][:3] or ["United States", "Europe"]
     for t in W.inc:
         if t.kind == "remote":
